@@ -83,3 +83,8 @@ def close_plugin():
 
 if __name__ == "__main__":
     start_plugin()
+
+#this is a comment of testing purposes
+#changed bg color
+#added new code
+#blah blah blah
