@@ -1,18 +1,16 @@
-#os is a module that 
+#os is python's built in a os module that used to access folders and files.
 import os
 
-# Substance 3D Painter modules
+# Substance 3D Painter API modules
 import substance_painter.ui
 import substance_painter.export
 import substance_painter.project
 import substance_painter.textureset
+import substance_painter.resource
 
 # PySide module to build custom UI
 from PySide6 import QtWidgets
-from PySide6.QtGui import QAction 
-
-#imports maya's 
-import maya.cmds
+from PySide6.QtGui import QAction
 
 plugin_widgets = []
 
@@ -59,7 +57,7 @@ def export_textures() :
         ]
         }
 
-substance_painter.export.export_project_textures( config )
+    substance_painter.export.export_project_textures( config )
 
 def start_plugin():
     # Create a text widget for a menu
@@ -83,8 +81,3 @@ def close_plugin():
 
 if __name__ == "__main__":
     start_plugin()
-
-#this is a comment of testing purposes
-#changed bg color
-#added new code
-#blah blah blah
