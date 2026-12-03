@@ -47,24 +47,24 @@ def export_textures() : #this defines a function called, "export_textures"
     config = {
         "exportShaderParams"  : False, #export only the textures, not shader settings
         "exportPath" : Path, #the folder to export the textures to using the defined path vairable above.
-        "exportList" : [ { "rootPath" : str(stack) } ], #which texture set to 
-        "exportPresets" : [ { "name" : "default", "maps" : [] } ],
-        "defaultExportPreset" : export_preset.url(),
+        "exportList" : [ { "rootPath" : str(stack) } ], #which texture set to export, str(stack) turns the active stack into its name
+        "exportPresets" : [ { "name" : "default", "maps" : [] } ],  #an empty custom preset. Currently unused.
+        "defaultExportPreset" : export_preset.url(), #tells Painter to use the export preset defined earlier, in this case PBR Metallic Roughness.
         "exportParameters" : [
             {
-                "parameters" : { "paddingAlgorithm": "infinite" }
+                "parameters" : { "paddingAlgorithm": "infinite" } #fills the empty space around uv islands by stretching edge colours outward to prevent visible seams.
             }
         ]
         }
 
     
 
-    substance_painter.export.export_project_textures( config )
+    substance_painter.export.export_project_textures( config ) #hands the settings defined in the directory, "config," and runs the export.
 
-def start_plugin():
+def start_plugin(): #a function that is called automatically when the plugin is ticked in the Python menu.
     # Create a text widget for a menu
-    Action = QAction("Custom Python Export",
-            triggered=export_textures)
+    Action = QAction("Custom Python Export", #creates the menu under file called, "Custom Python Export"
+            triggered=export_textures) #clicking the menu runs the export function.
 
     # Add this widget to the existing File menu of the application
     substance_painter.ui.add_action(
@@ -76,10 +76,10 @@ def start_plugin():
 
 def close_plugin():
     # Remove all widgets that have been added to the UI
-    for widget in plugin_widgets:
+    for widget in plugin_widgets: #
         substance_painter.ui.delete_ui_element(widget)
 
-    plugin_widgets.clear()
+    plugin_widgets.clear() #empties the list
 
 if __name__ == "__main__":
-    start_plugin()
+    start_plugin() #runs the start plugin function only when the file is run directly as a script.
