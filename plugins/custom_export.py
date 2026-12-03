@@ -41,6 +41,9 @@ def export_textures() : #this defines a function called, "export_textures"
     resolution = material.get_resolution()
 
     Path = substance_painter.project.file_path() #gets the file path for the Painter file.
+    if Path is None: #the project has never been saved, so there's no folder to export to
+        print("Save the project before exporting.")
+        return
     Path = os.path.dirname(Path) + "/" #the folder the textures will be saved in
 
     # This is a dictionary that contains all the export settings that Painter needs.
@@ -62,17 +65,41 @@ def export_textures() : #this defines a function called, "export_textures"
     substance_painter.export.export_project_textures( config ) #hands the settings defined in the directory, "config," and runs the export.
 
 def start_plugin(): #a function that is called automatically when the plugin is ticked in the Python menu.
-    # Create a text widget for a menu
-    Action = QAction("Custom Python Export", #creates the menu under file called, "Custom Python Export"
-            triggered=export_textures) #clicking the menu runs the export function.
+    #Creates the toolbar for the tool, stored in the variable "mainWindow"
+    mainWindow = substance_painter.ui.add_toolbar("Custom Texture Exporter", "custom_texture_exporter_toolbar")
 
-    # Add this widget to the existing File menu of the application
-    substance_painter.ui.add_action(
-    substance_painter.ui.ApplicationMenu.File,
-    Action )
+    #Builds the contents of the export window: an empty widget with a button inside it.
+    panel = QtWidgets.QWidget()
+    panel.setObjectName("custom_texture_exporter_panel") #unique ID so Painter remembers where the window was
+    panel.setWindowTitle("Custom Texture Exporter") #the title shown on the window's tab
+    layout = QtWidgets.QVBoxLayout(panel) #stacks things inside the window from top to bottom
+    exportButton = QtWidgets.QPushButton("Export Textures")
+    exportButton.clicked.connect(export_textures) #clicking the button in the window runs the export
+    layout.addWidget(exportButton)
+    layout.addStretch() #pushes the button to the top of the window
 
-    # Store the widget for proper cleanup later when stopping the plugin
-    plugin_widgets.append(Action)
+    #Turns the widget into a dockable Painter window, like the Layers or Properties windows.
+    dock = substance_painter.ui.add_dock_widget(panel)
+    dock.hide() #starts closed; the toolbar button opens it
+
+    #Creates the toolbar button. Passing mainWindow makes the toolbar its parent, so the button isn't deleted when this function ends.
+    Action = QAction("Custom Python Export", mainWindow)
+
+    #Clicking the toolbar button opens the window instead of exporting.
+    Action.triggered.connect(lambda: (dock.show(), dock.raise_()))
+
+    #Puts the button on the toolbar
+    mainWindow.addAction(Action)
+    mainWindow.show() #makes sure the toolbar is visible, even if Painter remembered it as hidden
+
+    #Also adds the same button to Painter's Window menu, so the tool can always be opened from there.
+    substance_painter.ui.add_action(substance_painter.ui.ApplicationMenu.Window, Action)
+
+    #adds the window's contents, the window and the toolbar to the list so close_plugin() removes them.
+    #Keeping panel in this list also stops Python from deleting it (and its button) when this function ends.
+    plugin_widgets.append(panel)
+    plugin_widgets.append(dock)
+    plugin_widgets.append(mainWindow)
 
 def close_plugin():
     # Remove all widgets that have been added to the UI
