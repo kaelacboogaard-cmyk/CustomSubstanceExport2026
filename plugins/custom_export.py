@@ -28,22 +28,43 @@ import base64
 #The port Maya listens on. In Maya, open it with:  cmds.commandPort(name=":7001", sourceType="python")
 MAYA_PORT = 7001
 
-#This code is sent to Maya and runs INSIDE Maya (where maya.cmds works). It defines a function that
-#finds the material and connects the base color texture to it. It is plain text here in Painter.
+#This code is sent to Maya and runs INSIDE Maya (where maya.cmds works). It defines functions that
+#find the material and connect the base color and normal textures to it. It is plain text here in Painter.
 MAYA_CODE = '''
-def cte_connect_base_color(material_names, texture_path):
-    import maya.cmds as cmds
+import maya.cmds as cmds
 
+def cte_find_material(material_names):
     # Finds a material in the Maya scene whose name matches one of the names from Painter
     # (split(":")[-1] ignores namespaces, e.g. "frog:Bronze_Mat" matches "Bronze_Mat")
-    material = None
     for name in material_names:
         for node in cmds.ls(materials=True):
             if node.split(":")[-1] == name:
-                material = node
-                break
-        if material:
-            break
+                return node
+    return None
+
+def cte_make_file_node(name):
+    # Makes a file texture node plus a place2dTexture node, wired together the way the Hypershade does it
+    file_node = cmds.shadingNode("file", asTexture=True, isColorManaged=True, name=name)
+    place = cmds.shadingNode("place2dTexture", asUtility=True, name=name + "_place2d")
+    for attr in ("coverage", "translateFrame", "rotateFrame", "mirrorU", "mirrorV", "stagger", "wrapU", "wrapV",
+                 "repeatUV", "offset", "rotateUV", "noiseUV", "vertexUvOne", "vertexUvTwo", "vertexUvThree",
+                 "vertexCameraOne"):
+        cmds.connectAttr(place + "." + attr, file_node + "." + attr, force=True)
+    cmds.connectAttr(place + ".outUV", file_node + ".uvCoord", force=True)
+    cmds.connectAttr(place + ".outUvFilterSize", file_node + ".uvFilterSize", force=True)
+    return file_node
+
+def cte_set_file(file_node, texture_path, color_space):
+    # Points the file node at the exported texture and sets its color space
+    cmds.setAttr(file_node + ".fileTextureName", texture_path, type="string")
+    try:
+        cmds.setAttr(file_node + ".ignoreColorSpaceFileRules", True) # stops Maya's rules from changing it back
+        cmds.setAttr(file_node + ".colorSpace", color_space, type="string")
+    except Exception:
+        pass  # some color management setups name this differently; Maya then picks one itself
+
+def cte_connect_base_color(material_names, texture_path):
+    material = cte_find_material(material_names)
     if not material:
         return "ERROR: No material named " + " or ".join(material_names) + " was found in the open Maya scene."
 
@@ -58,32 +79,52 @@ def cte_connect_base_color(material_names, texture_path):
 
     # Reuses a file texture already plugged into that attribute, or makes a new one
     existing = cmds.listConnections(material + "." + attribute, source=True, destination=False, type="file") or []
-    if existing:
-        file_node = existing[0]
-    else:
-        file_node = cmds.shadingNode("file", asTexture=True, isColorManaged=True, name=material + "_BaseColor")
-        place = cmds.shadingNode("place2dTexture", asUtility=True, name=material + "_BaseColor_place2d")
-        # The standard connections Maya makes between a place2dTexture and a file node
-        for attr in ("coverage", "translateFrame", "rotateFrame", "mirrorU", "mirrorV", "stagger", "wrapU", "wrapV",
-                     "repeatUV", "offset", "rotateUV", "noiseUV", "vertexUvOne", "vertexUvTwo", "vertexUvThree",
-                     "vertexCameraOne"):
-            cmds.connectAttr(place + "." + attr, file_node + "." + attr, force=True)
-        cmds.connectAttr(place + ".outUV", file_node + ".uvCoord", force=True)
-        cmds.connectAttr(place + ".outUvFilterSize", file_node + ".uvFilterSize", force=True)
-
-    # Points the file node at the exported texture and marks it as a color (sRGB) image
-    cmds.setAttr(file_node + ".fileTextureName", texture_path, type="string")
-    try:
-        cmds.setAttr(file_node + ".colorSpace", "sRGB", type="string")
-    except Exception:
-        pass  # some color management setups name this differently; Maya then picks one itself
+    file_node = existing[0] if existing else cte_make_file_node(material + "_BaseColor")
+    cte_set_file(file_node, texture_path, "sRGB") # color images are sRGB
 
     # Connects the texture's RGB (outColor) to the material's RGB color
     cmds.connectAttr(file_node + ".outColor", material + "." + attribute, force=True)
     return "OK: Connected " + file_node + ".outColor to " + material + "." + attribute
 
-import __main__
-__main__.cte_connect_base_color = cte_connect_base_color
+def cte_connect_normal(material_names, texture_path, invert_y):
+    material = cte_find_material(material_names)
+    if not material:
+        return "ERROR: No material named " + " or ".join(material_names) + " was found in the open Maya scene."
+    if not cmds.attributeQuery("normalCamera", node=material, exists=True):
+        return "ERROR: The material " + material + " has no normalCamera attribute."
+
+    # aiNormalMap is an Arnold node, so the Arnold plug-in (mtoa) must be loaded
+    if not cmds.pluginInfo("mtoa", query=True, loaded=True):
+        try:
+            cmds.loadPlugin("mtoa")
+        except Exception:
+            return "ERROR: The Arnold plug-in (mtoa) could not be loaded, so aiNormalMap is not available."
+
+    # Reuses an aiNormalMap already plugged into the material, or makes a new one
+    normal_nodes = cmds.listConnections(material + ".normalCamera", source=True, destination=False, type="aiNormalMap") or []
+    normal_node = normal_nodes[0] if normal_nodes else cmds.shadingNode("aiNormalMap", asUtility=True, name=material + "_aiNormalMap")
+
+    # Reuses a file texture already plugged into the aiNormalMap, or makes a new one
+    existing = cmds.listConnections(normal_node + ".input", source=True, destination=False, type="file") or []
+    file_node = existing[0] if existing else cte_make_file_node(material + "_Normal")
+    cte_set_file(file_node, texture_path, "Raw") # normal maps store directions, not colors, so they must be Raw
+
+    # DirectX normal maps have their green (Y) channel flipped compared with what Arnold expects
+    cmds.setAttr(normal_node + ".invertY", invert_y)
+
+    # file RGB -> aiNormalMap input, then aiNormalMap -> material's normal
+    cmds.connectAttr(file_node + ".outColor", normal_node + ".input", force=True)
+    cmds.connectAttr(normal_node + ".outValue", material + ".normalCamera", force=True)
+    return ("OK: Connected " + file_node + ".outColor to " + normal_node + ".input and " + normal_node +
+            ".outValue to " + material + ".normalCamera" + (" (Invert Y on, for DirectX)" if invert_y else ""))
+
+def cte_run(function_name, *args):
+    # Runs one of the functions above. If anything goes wrong inside Maya, it returns the error as text
+    # (starting with "ERROR:") so Painter can show it, instead of the error only appearing in Maya.
+    try:
+        return globals()[function_name](*args)
+    except Exception as error:
+        return "ERROR: " + function_name + " failed in Maya: " + type(error).__name__ + ": " + str(error)
 '''
 
 def send_to_maya(command):
@@ -94,23 +135,48 @@ def send_to_maya(command):
         reply = connection.recv(4096)
     return reply.decode("utf-8", "replace").strip("\x00\n\r ") #removes the invisible characters Maya adds at the end
 
-def connect_base_color_in_maya(material_names, texture_path):
-    #Step 1: sends MAYA_CODE to Maya, which defines cte_connect_base_color there.
+def connect_textures_in_maya(material_names, base_color_path, normal_path, invert_y):
+    #Step 1: sends MAYA_CODE to Maya, which defines the cte_ functions there.
     #The code is base64-encoded so it travels as one line, then Maya decodes and runs it with exec().
+    #exec(..., __main__.__dict__) runs it in Maya's main namespace. Without that, Maya runs it in a temporary
+    #namespace and the functions can't find each other (cte_connect_normal couldn't see cte_find_material).
     encoded = base64.b64encode(MAYA_CODE.encode("utf-8")).decode("ascii")
-    send_to_maya("import base64; exec(base64.b64decode('" + encoded + "').decode('utf-8'))")
+    send_to_maya("import base64; exec(base64.b64decode('" + encoded + "').decode('utf-8'), __import__('__main__').__dict__)")
 
-    #Step 2: calls that function in Maya. repr() adds quotes and escapes, so names and paths are sent safely.
-    return send_to_maya("__import__('__main__').cte_connect_base_color(" + repr(material_names) + ", " + repr(texture_path) + ")")
+    #Step 2: calls the functions in Maya for each texture that was found. repr() adds quotes and escapes,
+    #so names and paths are sent safely. Each reply is collected in a list.
+    replies = []
+    if base_color_path:
+        replies.append(send_to_maya("__import__('__main__').cte_run('cte_connect_base_color', " +
+                                    repr(material_names) + ", " + repr(base_color_path) + ")"))
+    if normal_path:
+        replies.append(send_to_maya("__import__('__main__').cte_run('cte_connect_normal', " +
+                                    repr(material_names) + ", " + repr(normal_path) + ", " + repr(invert_y) + ")"))
+    return replies
 
-def find_base_color_file(files):
-    #Looks through the exported file paths for the base color texture, using common names for it.
+def find_texture_file(files, words):
+    #Looks through the exported file paths for the first one whose name contains any of the given words.
     for path in files:
         filename = os.path.basename(path).lower() #just the file's name, in lowercase
-        for word in ("basecolor", "base_color", "albedo", "diffuse"):
+        for word in words:
             if word in filename:
-                return path
+                return path.replace("\\", "/") #Maya prefers forward slashes
     return None #None means "nothing found"
+
+def normal_is_directx(preset_url):
+    #Checks the output template to see if its normal map is DirectX style (green channel flipped).
+    #Painter's templates name the source map "Normal_DirectX" or "Normal_OpenGL".
+    try:
+        preset = substance_painter.export.ResourceExportPreset(substance_painter.resource.ResourceID.from_url(preset_url))
+        maps = preset.list_output_maps()
+    except Exception: #e.g. a predefined template, which can't be read this way
+        return False
+    for output_map in maps:
+        if "normal" in output_map.get("fileName", "").lower():
+            for channel in output_map.get("channels", []):
+                if "directx" in str(channel.get("srcMapName", "")).lower():
+                    return True
+    return False
 
 def export_textures(export_folder="", export_preset_url="", connect_maya=False) : #defines a function called "export_textures". The inputs come from the window ("" if not chosen). connect_maya is True when the Maya checkbox is ticked.
     # Verify if a project is open before trying to export something
@@ -198,20 +264,23 @@ def export_textures(export_folder="", export_preset_url="", connect_maya=False) 
 
     print("Exported " + str(exported_count) + " textures to " + Path) #writes a summary in Painter's log window
 
-    #--- Connects the exported base color to the matching material in Maya ---
+    #--- Connects the exported base color and normal map to the matching material in Maya ---
     if not connect_maya: #the Maya checkbox isn't ticked, so stop here
         return
 
     #Puts every exported file path into one list (result.textures groups them by texture set)
     all_files = [path for files in result.textures.values() for path in files]
-    base_color_file = find_base_color_file(all_files)
-    if base_color_file is None:
+    base_color_file = find_texture_file(all_files, ("basecolor", "base_color", "albedo", "diffuse"))
+    normal_file = find_texture_file(all_files, ("normal",))
+    if base_color_file is None and normal_file is None:
         QtWidgets.QMessageBox.warning(
             substance_painter.ui.get_main_window(),
-            "No Base Color Texture",
-            "The textures were exported, but none of them looks like a base color map, so nothing was connected in Maya.\n\n"
-            "Its file name needs to contain BaseColor, Albedo or Diffuse.")
+            "No Textures to Connect",
+            "The textures were exported, but none of them looks like a base color or normal map, so nothing was connected in Maya.\n\n"
+            "Their file names need to contain BaseColor, Albedo, Diffuse or Normal.")
         return
+
+    invert_y = normal_is_directx(export_preset_url) #True if the template exports DirectX-style normals
 
     #The Maya material's name: the texture set's name when the mesh was imported (that comes from the Maya material),
     #plus its current name in case it was renamed in Painter. The list keeps both so either can match.
@@ -220,7 +289,7 @@ def export_textures(export_folder="", export_preset_url="", connect_maya=False) 
         material_names.append(str(material.name))
 
     try:
-        reply = connect_base_color_in_maya(material_names, base_color_file.replace("\\", "/")) #Maya prefers forward slashes
+        replies = connect_textures_in_maya(material_names, base_color_file, normal_file, invert_y)
     except OSError: #Maya isn't open, or its command port isn't open
         QtWidgets.QMessageBox.warning(
             substance_painter.ui.get_main_window(),
@@ -231,17 +300,23 @@ def export_textures(export_folder="", export_preset_url="", connect_maya=False) 
             "cmds.commandPort(name=\":" + str(MAYA_PORT) + "\", sourceType=\"python\")")
         return
 
-    print("Maya: " + reply) #writes Maya's reply in Painter's log window
-    if reply.startswith("OK"):
-        QtWidgets.QMessageBox.information(
-            substance_painter.ui.get_main_window(),
-            "Connected in Maya",
-            reply[4:]) #the reply without the "OK: " at the start
+    for reply in replies:
+        print("Maya: " + reply) #writes each of Maya's replies in Painter's log window
+
+    #Builds one message from all the replies, each on its own line without the "OK: " / "ERROR: " at the start
+    message = "\n\n".join(reply.split(": ", 1)[-1] for reply in replies)
+    if not base_color_file:
+        message += "\n\nNo base color map was exported, so the base color was not connected."
+    if not normal_file:
+        message += "\n\nNo normal map was exported, so the normal was not connected."
+
+    if all(reply.startswith("OK") for reply in replies): #every connection worked
+        QtWidgets.QMessageBox.information(substance_painter.ui.get_main_window(), "Connected in Maya", message)
     else:
         QtWidgets.QMessageBox.warning(
             substance_painter.ui.get_main_window(),
             "Maya Connection Problem",
-            "The textures were exported, but Maya reported a problem:\n\n" + reply)
+            "The textures were exported, but Maya reported a problem:\n\n" + message)
 
 def start_plugin(): #a function that is called automatically when the plugin is ticked in the Python menu.
     #Creates the toolbar for the tool, stored in the variable "mainWindow"
@@ -355,7 +430,7 @@ def start_plugin(): #a function that is called automatically when the plugin is 
     layout.addLayout(outputTemplateUI) #puts the row inside the window
 
     #--- Maya checkbox: when ticked, the base color is connected in Maya after exporting ---
-    mayaCheckBox = QtWidgets.QCheckBox("Connect Base Color in Maya")
+    mayaCheckBox = QtWidgets.QCheckBox("Connect Base Color and Normal in Maya")
     mayaCheckBox.setChecked(settings.value("connect_maya", False, type=bool)) #ticked or not, as remembered from last time
     mayaCheckBox.toggled.connect(lambda checked: settings.setValue("connect_maya", checked)) #remembers the choice
     layout.addWidget(mayaCheckBox)
