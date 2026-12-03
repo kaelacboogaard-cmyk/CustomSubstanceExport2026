@@ -20,6 +20,14 @@ def export_textures(export_folder="") : #defines a function called "export_textu
     if not substance_painter.project.is_open() :
         return
 
+    # Stops the export and shows an error box if no output folder has been chosen yet
+    if not export_folder:
+        QtWidgets.QMessageBox.warning(
+            substance_painter.ui.get_main_window(), #the window the error box belongs to, so it appears on top of Painter
+            "No Output Directory", #the error box's title
+            "You need to select an output directory to continue.\n\nClick Browse... to choose a folder.") #the message (\n starts a new line)
+        return
+
     # Get the currently active layer stack currently being worked in and stores in in the variable called "stack"
     stack = substance_painter.textureset.get_active_stack()
 
@@ -40,17 +48,15 @@ def export_textures(export_folder="") : #defines a function called "export_textu
     # Stores the resolution of the texture set in the export settings
     resolution = material.get_resolution()
 
-    if export_folder: #a folder was chosen in the window, so export there
-        if not os.path.isdir(export_folder): #stops if the folder typed in the box doesn't exist
-            print("Export folder does not exist: " + export_folder)
-            return
-        Path = export_folder + "/"
-    else: #no folder chosen, so use the project's folder like before
-        Path = substance_painter.project.file_path() #gets the file path for the Painter file.
-        if Path is None: #the project has never been saved, so there's no folder to export to
-            print("Save the project or choose an export folder before exporting.")
-            return
-        Path = os.path.dirname(Path) + "/" #the folder the textures will be saved in
+    # Stops with an error box if the chosen folder no longer exists (for example, it was deleted or renamed)
+    if not os.path.isdir(export_folder):
+        QtWidgets.QMessageBox.warning(
+            substance_painter.ui.get_main_window(),
+            "Output Directory Not Found",
+            "The selected output directory no longer exists:\n" + export_folder + "\n\nClick Browse... to choose another folder.")
+        return
+
+    Path = export_folder + "/" #the folder the textures will be saved in
 
     # This is a dictionary that contains all the export settings that Painter needs.
     config = {
