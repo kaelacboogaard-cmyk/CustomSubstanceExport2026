@@ -15,7 +15,7 @@ from PySide6.QtGui import QAction
 plugin_widgets = []
 #stores an empty list of everything the plugin adds to Painter's interface and removes it when the plugin is turned off.
 
-def export_textures() : #this defines a function called, "export_textures"
+def export_textures(export_folder="") : #defines a function called "export_textures". export_folder is the folder chosen in the window ("" if none was chosen).
     # Verify if a project is open before trying to export something
     if not substance_painter.project.is_open() :
         return
@@ -40,11 +40,17 @@ def export_textures() : #this defines a function called, "export_textures"
     # Stores the resolution of the texture set in the export settings
     resolution = material.get_resolution()
 
-    Path = substance_painter.project.file_path() #gets the file path for the Painter file.
-    if Path is None: #the project has never been saved, so there's no folder to export to
-        print("Save the project before exporting.")
-        return
-    Path = os.path.dirname(Path) + "/" #the folder the textures will be saved in
+    if export_folder: #a folder was chosen in the window, so export there
+        if not os.path.isdir(export_folder): #stops if the folder typed in the box doesn't exist
+            print("Export folder does not exist: " + export_folder)
+            return
+        Path = export_folder + "/"
+    else: #no folder chosen, so use the project's folder like before
+        Path = substance_painter.project.file_path() #gets the file path for the Painter file.
+        if Path is None: #the project has never been saved, so there's no folder to export to
+            print("Save the project or choose an export folder before exporting.")
+            return
+        Path = os.path.dirname(Path) + "/" #the folder the textures will be saved in
 
     # This is a dictionary that contains all the export settings that Painter needs.
     config = {
@@ -73,10 +79,33 @@ def start_plugin(): #a function that is called automatically when the plugin is 
     panel.setObjectName("custom_texture_exporter_panel") #unique ID so Painter remembers where the window was
     panel.setWindowTitle("Custom Texture Exporter") #the title shown on the window's tab
     layout = QtWidgets.QVBoxLayout(panel) #stacks things inside the window from top to bottom
+
+    #--- Output folder row: a label, a text box showing the folder, and a Browse button ---
+    layout.addWidget(QtWidgets.QLabel("Export folder:"))
+
+    outputFolderUI = QtWidgets.QHBoxLayout() #places things side by side, left to right
+    folderBox = QtWidgets.QLineEdit() #a one-line text box that holds the chosen folder path
+    folderBox.setPlaceholderText("output directory") #grey hint shown while the box is empty
+    folderBox.setReadOnly(True) #stops typing in the box; the folder can only be set with Browse...
+    browseButton = QtWidgets.QPushButton("Browse...")
+
+    def choose_folder(): #runs when Browse... is clicked
+        #Opens the computer's file explorer so the user can pick a folder. Returns "" if they cancel.
+        folder = QtWidgets.QFileDialog.getExistingDirectory(panel, "Choose export folder", folderBox.text())
+        if folder: #only update the box if a folder was actually picked
+            folderBox.setText(folder)
+
+    browseButton.clicked.connect(choose_folder)
+    outputFolderUI.addWidget(folderBox)
+    outputFolderUI.addWidget(browseButton)
+    layout.addLayout(outputFolderUI) #puts the row inside the window
+
+    #--- Export button ---
     exportButton = QtWidgets.QPushButton("Export Textures")
-    exportButton.clicked.connect(export_textures) #clicking the button in the window runs the export
+    #clicking the button runs the export, passing in whatever folder is in the text box
+    exportButton.clicked.connect(lambda: export_textures(folderBox.text()))
     layout.addWidget(exportButton)
-    layout.addStretch() #pushes the button to the top of the window
+    layout.addStretch() #pushes everything to the top of the window
 
     #Turns the widget into a dockable Painter window, like the Layers or Properties windows.
     dock = substance_painter.ui.add_dock_widget(panel)
