@@ -20,7 +20,99 @@ settings = QSettings("CustomTextureExporter", "custom_export")
 plugin_widgets = []
 #stores an empty list of everything the plugin adds to Painter's interface and removes it when the plugin is turned off.
 
-def export_textures(export_folder="", export_preset_url="") : #defines a function called "export_textures". export_folder and export_preset_url come from the window ("" if not chosen).
+#socket lets Painter talk to other programs over the network (here: Maya on the same computer).
+#base64 turns text into a safe single line of letters and numbers so it can be sent in one message.
+import socket
+import base64
+
+#The port Maya listens on. In Maya, open it with:  cmds.commandPort(name=":7001", sourceType="python")
+MAYA_PORT = 7001
+
+#This code is sent to Maya and runs INSIDE Maya (where maya.cmds works). It defines a function that
+#finds the material and connects the base color texture to it. It is plain text here in Painter.
+MAYA_CODE = '''
+def cte_connect_base_color(material_names, texture_path):
+    import maya.cmds as cmds
+
+    # Finds a material in the Maya scene whose name matches one of the names from Painter
+    # (split(":")[-1] ignores namespaces, e.g. "frog:Bronze_Mat" matches "Bronze_Mat")
+    material = None
+    for name in material_names:
+        for node in cmds.ls(materials=True):
+            if node.split(":")[-1] == name:
+                material = node
+                break
+        if material:
+            break
+    if not material:
+        return "ERROR: No material named " + " or ".join(material_names) + " was found in the open Maya scene."
+
+    # Finds the material's color attribute: baseColor (Standard Surface / aiStandardSurface) or color (Lambert, Blinn, Phong)
+    attribute = None
+    for attr in ("baseColor", "color"):
+        if cmds.attributeQuery(attr, node=material, exists=True):
+            attribute = attr
+            break
+    if not attribute:
+        return "ERROR: The material " + material + " has no baseColor or color attribute."
+
+    # Reuses a file texture already plugged into that attribute, or makes a new one
+    existing = cmds.listConnections(material + "." + attribute, source=True, destination=False, type="file") or []
+    if existing:
+        file_node = existing[0]
+    else:
+        file_node = cmds.shadingNode("file", asTexture=True, isColorManaged=True, name=material + "_BaseColor")
+        place = cmds.shadingNode("place2dTexture", asUtility=True, name=material + "_BaseColor_place2d")
+        # The standard connections Maya makes between a place2dTexture and a file node
+        for attr in ("coverage", "translateFrame", "rotateFrame", "mirrorU", "mirrorV", "stagger", "wrapU", "wrapV",
+                     "repeatUV", "offset", "rotateUV", "noiseUV", "vertexUvOne", "vertexUvTwo", "vertexUvThree",
+                     "vertexCameraOne"):
+            cmds.connectAttr(place + "." + attr, file_node + "." + attr, force=True)
+        cmds.connectAttr(place + ".outUV", file_node + ".uvCoord", force=True)
+        cmds.connectAttr(place + ".outUvFilterSize", file_node + ".uvFilterSize", force=True)
+
+    # Points the file node at the exported texture and marks it as a color (sRGB) image
+    cmds.setAttr(file_node + ".fileTextureName", texture_path, type="string")
+    try:
+        cmds.setAttr(file_node + ".colorSpace", "sRGB", type="string")
+    except Exception:
+        pass  # some color management setups name this differently; Maya then picks one itself
+
+    # Connects the texture's RGB (outColor) to the material's RGB color
+    cmds.connectAttr(file_node + ".outColor", material + "." + attribute, force=True)
+    return "OK: Connected " + file_node + ".outColor to " + material + "." + attribute
+
+import __main__
+__main__.cte_connect_base_color = cte_connect_base_color
+'''
+
+def send_to_maya(command):
+    #Opens a connection to Maya's command port, sends one line of Python, and returns Maya's reply as text.
+    #timeout=5 means it gives up after 5 seconds instead of freezing Painter.
+    with socket.create_connection(("localhost", MAYA_PORT), timeout=5) as connection:
+        connection.sendall(command.encode("utf-8"))
+        reply = connection.recv(4096)
+    return reply.decode("utf-8", "replace").strip("\x00\n\r ") #removes the invisible characters Maya adds at the end
+
+def connect_base_color_in_maya(material_names, texture_path):
+    #Step 1: sends MAYA_CODE to Maya, which defines cte_connect_base_color there.
+    #The code is base64-encoded so it travels as one line, then Maya decodes and runs it with exec().
+    encoded = base64.b64encode(MAYA_CODE.encode("utf-8")).decode("ascii")
+    send_to_maya("import base64; exec(base64.b64decode('" + encoded + "').decode('utf-8'))")
+
+    #Step 2: calls that function in Maya. repr() adds quotes and escapes, so names and paths are sent safely.
+    return send_to_maya("__import__('__main__').cte_connect_base_color(" + repr(material_names) + ", " + repr(texture_path) + ")")
+
+def find_base_color_file(files):
+    #Looks through the exported file paths for the base color texture, using common names for it.
+    for path in files:
+        filename = os.path.basename(path).lower() #just the file's name, in lowercase
+        for word in ("basecolor", "base_color", "albedo", "diffuse"):
+            if word in filename:
+                return path
+    return None #None means "nothing found"
+
+def export_textures(export_folder="", export_preset_url="", connect_maya=False) : #defines a function called "export_textures". The inputs come from the window ("" if not chosen). connect_maya is True when the Maya checkbox is ticked.
     # Verify if a project is open before trying to export something
     if not substance_painter.project.is_open() :
         QtWidgets.QMessageBox.warning(
@@ -105,6 +197,51 @@ def export_textures(export_folder="", export_preset_url="") : #defines a functio
         return
 
     print("Exported " + str(exported_count) + " textures to " + Path) #writes a summary in Painter's log window
+
+    #--- Connects the exported base color to the matching material in Maya ---
+    if not connect_maya: #the Maya checkbox isn't ticked, so stop here
+        return
+
+    #Puts every exported file path into one list (result.textures groups them by texture set)
+    all_files = [path for files in result.textures.values() for path in files]
+    base_color_file = find_base_color_file(all_files)
+    if base_color_file is None:
+        QtWidgets.QMessageBox.warning(
+            substance_painter.ui.get_main_window(),
+            "No Base Color Texture",
+            "The textures were exported, but none of them looks like a base color map, so nothing was connected in Maya.\n\n"
+            "Its file name needs to contain BaseColor, Albedo or Diffuse.")
+        return
+
+    #The Maya material's name: the texture set's name when the mesh was imported (that comes from the Maya material),
+    #plus its current name in case it was renamed in Painter. The list keeps both so either can match.
+    material_names = [str(material.original_name)]
+    if str(material.name) not in material_names:
+        material_names.append(str(material.name))
+
+    try:
+        reply = connect_base_color_in_maya(material_names, base_color_file.replace("\\", "/")) #Maya prefers forward slashes
+    except OSError: #Maya isn't open, or its command port isn't open
+        QtWidgets.QMessageBox.warning(
+            substance_painter.ui.get_main_window(),
+            "Can't Reach Maya",
+            "The textures were exported, but Painter couldn't connect to Maya.\n\n"
+            "Make sure Maya is open, then run this in Maya's Script Editor (Python tab):\n\n"
+            "import maya.cmds as cmds\n"
+            "cmds.commandPort(name=\":" + str(MAYA_PORT) + "\", sourceType=\"python\")")
+        return
+
+    print("Maya: " + reply) #writes Maya's reply in Painter's log window
+    if reply.startswith("OK"):
+        QtWidgets.QMessageBox.information(
+            substance_painter.ui.get_main_window(),
+            "Connected in Maya",
+            reply[4:]) #the reply without the "OK: " at the start
+    else:
+        QtWidgets.QMessageBox.warning(
+            substance_painter.ui.get_main_window(),
+            "Maya Connection Problem",
+            "The textures were exported, but Maya reported a problem:\n\n" + reply)
 
 def start_plugin(): #a function that is called automatically when the plugin is ticked in the Python menu.
     #Creates the toolbar for the tool, stored in the variable "mainWindow"
@@ -217,10 +354,16 @@ def start_plugin(): #a function that is called automatically when the plugin is 
     outputTemplateUI.addWidget(presetButton)
     layout.addLayout(outputTemplateUI) #puts the row inside the window
 
+    #--- Maya checkbox: when ticked, the base color is connected in Maya after exporting ---
+    mayaCheckBox = QtWidgets.QCheckBox("Connect Base Color in Maya")
+    mayaCheckBox.setChecked(settings.value("connect_maya", False, type=bool)) #ticked or not, as remembered from last time
+    mayaCheckBox.toggled.connect(lambda checked: settings.setValue("connect_maya", checked)) #remembers the choice
+    layout.addWidget(mayaCheckBox)
+
     #--- Export button ---
     exportButton = QtWidgets.QPushButton("Export Textures")
-    #clicking the button runs the export, passing in whatever folder is in the text box
-    exportButton.clicked.connect(lambda: export_textures(folderBox.text(), chosenPreset["url"]))
+    #clicking the button runs the export, passing in the folder, the template, and whether the Maya box is ticked
+    exportButton.clicked.connect(lambda: export_textures(folderBox.text(), chosenPreset["url"], mayaCheckBox.isChecked()))
     layout.addWidget(exportButton)
     layout.addStretch() #pushes everything to the top of the window
 
