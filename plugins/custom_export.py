@@ -1,5 +1,7 @@
 #os is python's built in a os module that used to access folders and files.
 import os
+#re is python's built in module for "regular expressions": patterns used to match text, like file names.
+import re
 
 # Substance 3D Painter API modules
 import substance_painter.ui #imports Painter's interface.
@@ -33,6 +35,11 @@ MAYA_PORT = 7001
 MAYA_CODE = '''
 import maya.cmds as cmds
 
+def cte_connect(source, destination, force=True):
+    # Connects two attributes, but skips it if they are already connected (avoids warnings when re-exporting)
+    if not cmds.isConnected(source, destination):
+        cmds.connectAttr(source, destination, force=force)
+
 def cte_find_material(material_names):
     # Finds a material in the Maya scene whose name matches one of the names from Painter
     # (split(":")[-1] ignores namespaces, e.g. "frog:Bronze_Mat" matches "Bronze_Mat")
@@ -49,10 +56,19 @@ def cte_make_file_node(name):
     for attr in ("coverage", "translateFrame", "rotateFrame", "mirrorU", "mirrorV", "stagger", "wrapU", "wrapV",
                  "repeatUV", "offset", "rotateUV", "noiseUV", "vertexUvOne", "vertexUvTwo", "vertexUvThree",
                  "vertexCameraOne"):
-        cmds.connectAttr(place + "." + attr, file_node + "." + attr, force=True)
-    cmds.connectAttr(place + ".outUV", file_node + ".uvCoord", force=True)
-    cmds.connectAttr(place + ".outUvFilterSize", file_node + ".uvFilterSize", force=True)
+        cte_connect(place + "." + attr, file_node + "." + attr, force=True)
+    cte_connect(place + ".outUV", file_node + ".uvCoord", force=True)
+    cte_connect(place + ".outUvFilterSize", file_node + ".uvFilterSize", force=True)
     return file_node
+
+def cte_raw_space():
+    # The name of the "raw" (no color conversion) color space. ACES configs call it "Utility - Raw",
+    # Maya's default config calls it "Raw". This picks whichever one the open scene has.
+    available = cmds.colorManagementPrefs(query=True, inputSpaceNames=True) or []
+    for name in ("Utility - Raw", "Raw"):
+        if name in available:
+            return name
+    return "Raw"
 
 def cte_set_file(file_node, texture_path, color_space):
     # Points the file node at the exported texture and sets its color space
@@ -63,28 +79,114 @@ def cte_set_file(file_node, texture_path, color_space):
     except Exception:
         pass  # some color management setups name this differently; Maya then picks one itself
 
+def cte_find_attribute(node, names):
+    # Returns the first attribute in names that the node has, or None
+    for name in names:
+        if cmds.attributeQuery(name, node=node, exists=True):
+            return name
+    return None
+
+def cte_color_attribute(material):
+    # The material's color attribute: baseColor (Standard Surface / aiStandardSurface / OpenPBR) or color (Lambert, Blinn, Phong)
+    return cte_find_attribute(material, ("baseColor", "color"))
+
 def cte_connect_base_color(material_names, texture_path):
     material = cte_find_material(material_names)
     if not material:
         return "ERROR: No material named " + " or ".join(material_names) + " was found in the open Maya scene."
 
-    # Finds the material's color attribute: baseColor (Standard Surface / aiStandardSurface) or color (Lambert, Blinn, Phong)
-    attribute = None
-    for attr in ("baseColor", "color"):
-        if cmds.attributeQuery(attr, node=material, exists=True):
-            attribute = attr
-            break
+    attribute = cte_color_attribute(material)
     if not attribute:
         return "ERROR: The material " + material + " has no baseColor or color attribute."
 
-    # Reuses a file texture already plugged into that attribute, or makes a new one
-    existing = cmds.listConnections(material + "." + attribute, source=True, destination=False, type="file") or []
+    # Where the base color texture plugs in: straight into the material, or into input1 of the AO multiply node
+    # if AO has already been set up (see cte_connect_ao), so re-exporting doesn't break the AO connection
+    target = material + "." + attribute
+    sources = cmds.listConnections(target, source=True, destination=False) or []
+    if sources and sources[0] == material + "_AO_multiply":
+        target = sources[0] + ".input1"
+
+    # Reuses a file texture already plugged in there, or makes a new one
+    existing = cmds.listConnections(target, source=True, destination=False, type="file") or []
     file_node = existing[0] if existing else cte_make_file_node(material + "_BaseColor")
     cte_set_file(file_node, texture_path, "sRGB") # color images are sRGB
 
     # Connects the texture's RGB (outColor) to the material's RGB color
-    cmds.connectAttr(file_node + ".outColor", material + "." + attribute, force=True)
-    return "OK: Connected " + file_node + ".outColor to " + material + "." + attribute
+    cte_connect(file_node + ".outColor", target, force=True)
+    return "OK: Connected " + file_node + ".outColor to " + target
+
+def cte_data_file_node(material, texture_path):
+    # Finds a file node that already loads this exact image (so a packed ORM image is loaded only once
+    # and reused for AO, roughness and metallic), or makes a new one. Data maps are always Raw.
+    wanted = texture_path.replace("\\\\", "/").lower()
+    for node in cmds.ls(type="file"):
+        if (cmds.getAttr(node + ".fileTextureName") or "").replace("\\\\", "/").lower() == wanted:
+            file_node = node
+            break
+    else: # the for loop finished without break: no file node has this image yet
+        stem = texture_path.replace("\\\\", "/").split("/")[-1].rsplit(".", 1)[0] # file name without folder or extension
+        file_node = cte_make_file_node(stem)
+    cte_set_file(file_node, texture_path, cte_raw_space())
+    return file_node
+
+# Which file output attribute holds each channel. "L" is a grayscale image, where red = green = blue.
+CTE_CHANNEL_OUTPUT = {"R": "outColorR", "G": "outColorG", "B": "outColorB", "A": "outAlpha", "L": "outColorR"}
+
+def cte_connect_value(material, attribute_names, texture_path, channel, label):
+    # Connects one channel of a data map (metallic or roughness) to a single-value material attribute
+    attribute = cte_find_attribute(material, attribute_names)
+    if not attribute:
+        return "ERROR: The material " + material + " has no " + label + " attribute (" + " or ".join(attribute_names) + ")."
+    file_node = cte_data_file_node(material, texture_path)
+    output = file_node + "." + CTE_CHANNEL_OUTPUT.get(channel, "outColorR")
+    cte_connect(output, material + "." + attribute, force=True)
+    return "OK: Connected " + output + " to " + material + "." + attribute
+
+def cte_connect_ao(material, texture_path, channel):
+    # Arnold materials have no AO input, so AO is multiplied into the base color instead:
+    #   base color texture -> input1 [multiplyDivide] output -> material base color
+    #   AO channel         -> input2 (X, Y and Z)
+    attribute = cte_color_attribute(material)
+    if not attribute:
+        return "ERROR: The material " + material + " has no baseColor or color attribute to apply AO to."
+    target = material + "." + attribute
+
+    multiply = material + "_AO_multiply"
+    if not cmds.objExists(multiply):
+        multiply = cmds.shadingNode("multiplyDivide", asUtility=True, name=multiply)
+        cmds.setAttr(multiply + ".operation", 1) # 1 = multiply
+
+    # If the multiply node isn't feeding the material yet, move whatever was there into its input1
+    current = cmds.listConnections(target, source=True, destination=False, plugs=True) or []
+    if not current or current[0].split(".")[0] != multiply:
+        if current:
+            cte_connect(current[0], multiply + ".input1", force=True)
+        else: # no texture yet: copy the material's plain color into input1
+            cmds.setAttr(multiply + ".input1", *cmds.getAttr(target)[0], type="double3")
+        cte_connect(multiply + ".output", target, force=True)
+
+    file_node = cte_data_file_node(material, texture_path)
+    output = file_node + "." + CTE_CHANNEL_OUTPUT.get(channel, "outColorR")
+    for axis in ("X", "Y", "Z"):
+        cte_connect(output, multiply + ".input2" + axis, force=True)
+    return "OK: Connected " + output + " to " + multiply + ".input2 (AO multiplied into " + target + ")"
+
+def cte_connect_masks(material_names, items):
+    # items is a list of dictionaries from Painter, one per map: {"role": "metallic", "path": "...", "channel": "B"}
+    material = cte_find_material(material_names)
+    if not material:
+        return "ERROR: No material named " + " or ".join(material_names) + " was found in the open Maya scene."
+    results = []
+    for item in items:
+        if item["role"] == "metallic":
+            results.append(cte_connect_value(material, ("metalness", "baseMetalness"), item["path"], item["channel"], "metalness"))
+        elif item["role"] == "roughness":
+            results.append(cte_connect_value(material, ("specularRoughness",), item["path"], item["channel"], "roughness"))
+        elif item["role"] == "ao":
+            results.append(cte_connect_ao(material, item["path"], item["channel"]))
+    # One reply for all of them: "OK" only if every connection worked
+    status = "OK" if all(r.startswith("OK") for r in results) else "ERROR"
+    return status + ": " + "\\n".join(r.split(": ", 1)[-1] for r in results)
 
 def cte_connect_normal(material_names, texture_path, invert_y):
     material = cte_find_material(material_names)
@@ -107,14 +209,14 @@ def cte_connect_normal(material_names, texture_path, invert_y):
     # Reuses a file texture already plugged into the aiNormalMap, or makes a new one
     existing = cmds.listConnections(normal_node + ".input", source=True, destination=False, type="file") or []
     file_node = existing[0] if existing else cte_make_file_node(material + "_Normal")
-    cte_set_file(file_node, texture_path, "Raw") # normal maps store directions, not colors, so they must be Raw
+    cte_set_file(file_node, texture_path, cte_raw_space()) # normal maps store directions, not colors, so they must be Raw
 
     # DirectX normal maps have their green (Y) channel flipped compared with what Arnold expects
     cmds.setAttr(normal_node + ".invertY", invert_y)
 
     # file RGB -> aiNormalMap input, then aiNormalMap -> material's normal
-    cmds.connectAttr(file_node + ".outColor", normal_node + ".input", force=True)
-    cmds.connectAttr(normal_node + ".outValue", material + ".normalCamera", force=True)
+    cte_connect(file_node + ".outColor", normal_node + ".input", force=True)
+    cte_connect(normal_node + ".outValue", material + ".normalCamera", force=True)
     return ("OK: Connected " + file_node + ".outColor to " + normal_node + ".input and " + normal_node +
             ".outValue to " + material + ".normalCamera" + (" (Invert Y on, for DirectX)" if invert_y else ""))
 
@@ -135,7 +237,7 @@ def send_to_maya(command):
         reply = connection.recv(4096)
     return reply.decode("utf-8", "replace").strip("\x00\n\r ") #removes the invisible characters Maya adds at the end
 
-def connect_textures_in_maya(material_names, base_color_path, normal_path, invert_y):
+def connect_textures_in_maya(material_names, base_color_path, normal_path, invert_y, mask_items):
     #Step 1: sends MAYA_CODE to Maya, which defines the cte_ functions there.
     #The code is base64-encoded so it travels as one line, then Maya decodes and runs it with exec().
     #exec(..., __main__.__dict__) runs it in Maya's main namespace. Without that, Maya runs it in a temporary
@@ -152,7 +254,59 @@ def connect_textures_in_maya(material_names, base_color_path, normal_path, inver
     if normal_path:
         replies.append(send_to_maya("__import__('__main__').cte_run('cte_connect_normal', " +
                                     repr(material_names) + ", " + repr(normal_path) + ", " + repr(invert_y) + ")"))
+    if mask_items: #metallic, roughness and AO, all sent in one go
+        replies.append(send_to_maya("__import__('__main__').cte_run('cte_connect_masks', " +
+                                    repr(material_names) + ", " + repr(mask_items) + ")"))
     return replies
+
+def read_template_maps(preset_url):
+    #Gets the output template's list of maps. Each map has a "fileName" pattern (e.g. "$textureSet_ORM") and
+    #"channels", each saying which image channel ("R", "G", "B", "A" or "L" for grayscale) holds which
+    #Painter map ("srcMapName", e.g. "roughness"). Returns [] if the template can't be read (e.g. predefined ones).
+    try:
+        preset = substance_painter.export.ResourceExportPreset(substance_painter.resource.ResourceID.from_url(preset_url))
+        return preset.list_output_maps()
+    except Exception:
+        return []
+
+def file_matches_pattern(path, pattern):
+    #Checks if an exported file came from a template map. The pattern's $words (like $textureSet or $mesh)
+    #are replaced with ".*", which in a regular expression means "any text".
+    stem = os.path.splitext(os.path.basename(path))[0] #file name without folder or extension
+    pattern = os.path.basename(pattern.replace("\\", "/"))
+    #\$[A-Za-z]+ means "$ followed by letters": $textureSet in "$textureSet_ORM" stops before the "_"
+    regex = ".*".join(re.escape(part) for part in re.split(r"\$[A-Za-z]+", pattern)) #re.escape treats the rest as plain text
+    return re.fullmatch(regex, stem, re.IGNORECASE) is not None
+
+#Which Painter source maps count as metallic, roughness or AO (lowercase)
+MASK_ROLES = {
+    "metallic": ("metallic",),
+    "roughness": ("roughness",),
+    "ao": ("ambient_occlusion", "ao_mixed"),
+}
+
+def find_mask_items(files, preset_url):
+    #Works out which exported file and channel holds metallic, roughness and AO, using the output template.
+    #Returns a list like [{"role": "ao", "path": "D:/.../Bronze_Mat_ORM.png", "channel": "R"}, ...]
+    items = []
+    for output_map in read_template_maps(preset_url):
+        path = next((f for f in files if file_matches_pattern(f, output_map.get("fileName", ""))), None)
+        if path is None: #this map wasn't exported (e.g. the texture set doesn't use that channel)
+            continue
+        for channel in output_map.get("channels", []):
+            source = str(channel.get("srcMapName", "")).lower()
+            for role, names in MASK_ROLES.items():
+                if source in names and not any(item["role"] == role for item in items): #first match per role only
+                    items.append({"role": role, "path": path.replace("\\", "/"), "channel": channel.get("destChannel", "L")})
+
+    #Fallback if the template couldn't be read: look for separate grayscale files by name
+    if not items:
+        for role, words in (("metallic", ("metallic", "metalness")), ("roughness", ("roughness",)),
+                            ("ao", ("ambientocclusion", "ambient_occlusion", "_ao", "occlusion"))):
+            path = find_texture_file(files, words)
+            if path:
+                items.append({"role": role, "path": path, "channel": "L"})
+    return items
 
 def find_texture_file(files, words):
     #Looks through the exported file paths for the first one whose name contains any of the given words.
@@ -272,13 +426,16 @@ def export_textures(export_folder="", export_preset_url="", connect_maya=False) 
     all_files = [path for files in result.textures.values() for path in files]
     base_color_file = find_texture_file(all_files, ("basecolor", "base_color", "albedo", "diffuse"))
     normal_file = find_texture_file(all_files, ("normal",))
-    if base_color_file is None and normal_file is None:
+    mask_items = find_mask_items(all_files, export_preset_url) #metallic, roughness and AO, read from the template
+    if base_color_file is None and normal_file is None and not mask_items:
         QtWidgets.QMessageBox.warning(
             substance_painter.ui.get_main_window(),
             "No Textures to Connect",
-            "The textures were exported, but none of them looks like a base color or normal map, so nothing was connected in Maya.\n\n"
-            "Their file names need to contain BaseColor, Albedo, Diffuse or Normal.")
+            "The textures were exported, but none of them could be matched to base color, normal, metallic, roughness or AO, "
+            "so nothing was connected in Maya.")
         return
+    for item in mask_items:
+        print("Template: " + item["role"] + " is channel " + item["channel"] + " of " + item["path"]) #shows what was found in the log
 
     invert_y = normal_is_directx(export_preset_url) #True if the template exports DirectX-style normals
 
@@ -289,7 +446,7 @@ def export_textures(export_folder="", export_preset_url="", connect_maya=False) 
         material_names.append(str(material.name))
 
     try:
-        replies = connect_textures_in_maya(material_names, base_color_file, normal_file, invert_y)
+        replies = connect_textures_in_maya(material_names, base_color_file, normal_file, invert_y, mask_items)
     except OSError: #Maya isn't open, or its command port isn't open
         QtWidgets.QMessageBox.warning(
             substance_painter.ui.get_main_window(),
@@ -309,6 +466,9 @@ def export_textures(export_folder="", export_preset_url="", connect_maya=False) 
         message += "\n\nNo base color map was exported, so the base color was not connected."
     if not normal_file:
         message += "\n\nNo normal map was exported, so the normal was not connected."
+    for role in ("metallic", "roughness", "ao"):
+        if not any(item["role"] == role for item in mask_items):
+            message += "\n\nNo " + role + " map was found in the template's exported files, so it was not connected."
 
     if all(reply.startswith("OK") for reply in replies): #every connection worked
         QtWidgets.QMessageBox.information(substance_painter.ui.get_main_window(), "Connected in Maya", message)
@@ -430,7 +590,7 @@ def start_plugin(): #a function that is called automatically when the plugin is 
     layout.addLayout(outputTemplateUI) #puts the row inside the window
 
     #--- Maya checkbox: when ticked, the base color is connected in Maya after exporting ---
-    mayaCheckBox = QtWidgets.QCheckBox("Connect Base Color and Normal in Maya")
+    mayaCheckBox = QtWidgets.QCheckBox("Connect Textures to Material in Maya")
     mayaCheckBox.setChecked(settings.value("connect_maya", False, type=bool)) #ticked or not, as remembered from last time
     mayaCheckBox.toggled.connect(lambda checked: settings.setValue("connect_maya", checked)) #remembers the choice
     layout.addWidget(mayaCheckBox)
