@@ -99,15 +99,18 @@ def cte_connect_base_color(material_names, texture_path):
     if not attribute:
         return "ERROR: The material " + material + " has no baseColor or color attribute."
 
-    # Where the base color texture plugs in: straight into the material, or into input1 of the AO multiply node
-    # if AO has already been set up (see cte_connect_ao), so re-exporting doesn't break the AO connection
     target = material + "." + attribute
-    sources = cmds.listConnections(target, source=True, destination=False) or []
-    if sources and sources[0] == material + "_AO_multiply":
-        target = sources[0] + ".input1"
 
-    # Reuses a file texture already plugged in there, or makes a new one
-    existing = cmds.listConnections(target, source=True, destination=False, type="file") or []
+    # An older version of this plugin put an AO multiply node between the base color and the material.
+    # If it's there, take the base color file out of it and delete the multiply node.
+    multiply = material + "_AO_multiply"
+    existing = []
+    if cmds.objExists(multiply):
+        existing = cmds.listConnections(multiply + ".input1", source=True, destination=False, type="file") or []
+        cmds.delete(multiply)
+
+    # Reuses a file texture already plugged into the base color, or makes a new one
+    existing = existing or cmds.listConnections(target, source=True, destination=False, type="file") or []
     file_node = existing[0] if existing else cte_make_file_node(material + "_BaseColor")
     cte_set_file(file_node, texture_path, "sRGB") # color images are sRGB
 
@@ -143,33 +146,21 @@ def cte_connect_value(material, attribute_names, texture_path, channel, label):
     return "OK: Connected " + output + " to " + material + "." + attribute
 
 def cte_connect_ao(material, texture_path, channel):
-    # Arnold materials have no AO input, so AO is multiplied into the base color instead:
-    #   base color texture -> input1 [multiplyDivide] output -> material base color
-    #   AO channel         -> input2 (X, Y and Z)
-    attribute = cte_color_attribute(material)
-    if not attribute:
-        return "ERROR: The material " + material + " has no baseColor or color attribute to apply AO to."
-    target = material + "." + attribute
-
-    multiply = material + "_AO_multiply"
-    if not cmds.objExists(multiply):
-        multiply = cmds.shadingNode("multiplyDivide", asUtility=True, name=multiply)
-        cmds.setAttr(multiply + ".operation", 1) # 1 = multiply
-
-    # If the multiply node isn't feeding the material yet, move whatever was there into its input1
-    current = cmds.listConnections(target, source=True, destination=False, plugs=True) or []
-    if not current or current[0].split(".")[0] != multiply:
-        if current:
-            cte_connect(current[0], multiply + ".input1", force=True)
-        else: # no texture yet: copy the material's plain color into input1
-            cmds.setAttr(multiply + ".input1", *cmds.getAttr(target)[0], type="double3")
-        cte_connect(multiply + ".output", target, force=True)
-
-    file_node = cte_data_file_node(material, texture_path)
+    # Connects the AO channel straight to the material's ambient occlusion attribute, if it has one
+    # (any attribute with "occlusion" in its name, e.g. on game-engine shaders).
+    attribute = None
+    for attr in cmds.listAttr(material, connectable=True, scalar=True) or []:
+        if "occlusion" in attr.lower():
+            attribute = attr
+            break
+    file_node = cte_data_file_node(material, texture_path) # loads the packed image either way, as Raw
     output = file_node + "." + CTE_CHANNEL_OUTPUT.get(channel, "outColorR")
-    for axis in ("X", "Y", "Z"):
-        cte_connect(output, multiply + ".input2" + axis, force=True)
-    return "OK: Connected " + output + " to " + multiply + ".input2 (AO multiplied into " + target + ")"
+    if not attribute:
+        # aiStandardSurface / standardSurface have no AO input: Arnold works out occlusion itself when rendering.
+        # The channel is left unconnected instead of being multiplied into the base color.
+        return "OK: " + material + " (" + cmds.nodeType(material) + ") has no ambient occlusion input, so " + output + " was left unconnected."
+    cte_connect(output, material + "." + attribute, force=True)
+    return "OK: Connected " + output + " to " + material + "." + attribute
 
 def cte_connect_masks(material_names, items):
     # items is a list of dictionaries from Painter, one per map: {"role": "metallic", "path": "...", "channel": "B"}
