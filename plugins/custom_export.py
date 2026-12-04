@@ -266,7 +266,7 @@ def cte_connect_ao(material, texture_path, channel):
 
 def cte_shading_groups(material):
     # The shading groups (shadingEngine nodes) this material is plugged into. A shading group is what
-    # links a material to meshes, and it is also where displacement is plugged in.
+    # links a material to meshes.
     return cmds.listConnections(material + ".outColor", type="shadingEngine") or []
 
 def cte_material_shapes(material):
@@ -277,65 +277,6 @@ def cte_material_shapes(material):
             # a member can be a shape, or a transform whose shapes we need
             shapes += [member] if cmds.objectType(member, isAType="shape") else (cmds.listRelatives(member, shapes=True, fullPath=True) or [])
     return sorted(set(shapes))
-
-def cte_connect_height(material, texture_path, channel, override=False):
-    # Connects the height map as displacement:
-    #   height file --(grayscale)--> displacement [<material>_Displacement] --> shading group's Displacement Mat.
-    # override: if the shading group already has a displacement that this plugin didn't make, replace it
-    # (True) or leave it alone (False).
-    shading_groups = cte_shading_groups(material)
-    if not shading_groups:
-        return "ERROR: The material " + material + " isn't assigned to any mesh, so there is no shading group to add displacement to."
-
-    # What is already plugged into the shading group's Displacement Mat. slot
-    existing = []
-    for shading_group in shading_groups:
-        for node in cmds.listConnections(shading_group + ".displacementShader", source=True, destination=False) or []:
-            if node not in existing:
-                existing.append(node)
-    own_name = material.split(":")[-1] + "_Displacement" # the name this plugin gives its displacement node
-    own = [node for node in existing if node.split(":")[-1].startswith(own_name) and cmds.nodeType(node) == "displacementShader"]
-    others = [node for node in existing if node not in own]
-    if others and not override:
-        return ("OK: " + material + " already has displacement (" + ", ".join(others) + "), so it was kept and the height map "
-                "was not connected. Tick \\"Override existing displacement\\" to replace it.")
-
-    file_node = cte_data_file_node(material, texture_path, channel) # height is data, so Raw
-    output = file_node + "." + CTE_CHANNEL_OUTPUT.get(channel, "outColorR")
-
-    # Reuses this plugin's displacement node from an earlier export, or makes a new one
-    if own:
-        displacement = own[0]
-    else:
-        displacement = cmds.shadingNode("displacementShader", asShader=True, name=material + "_Displacement")
-        # How far the surface moves for white (in scene units). Small to start; change it on this node to taste.
-        # Only set on a new node, so a Scale you adjusted is kept when re-exporting.
-        cmds.setAttr(displacement + ".scale", 0.1)
-    # Painter's height maps use mid-grey (0.5) for "no height", so 0.5 is the zero point
-    if cmds.attributeQuery("aiDisplacementZeroValue", node=displacement, exists=True):
-        cmds.setAttr(displacement + ".aiDisplacementZeroValue", 0.5)
-    # Auto Bump adds the fine height detail as bump, so it shows even where the mesh isn't subdivided enough
-    if cmds.attributeQuery("aiDisplacementAutoBump", node=displacement, exists=True):
-        cmds.setAttr(displacement + ".aiDisplacementAutoBump", True)
-
-    cte_connect(output, displacement + ".displacement", force=True)
-    for shading_group in shading_groups:
-        cte_connect(displacement + ".displacement", shading_group + ".displacementShader", force=True)
-
-    # Arnold can only displace the points a mesh has. If a mesh has no subdivision, turn on 2 levels of
-    # Catmull-Clark subdivision so the height map has enough detail to work with. Meshes you already set
-    # up subdivision on are left alone.
-    subdivided = []
-    for shape in cte_material_shapes(material):
-        if cmds.attributeQuery("aiSubdivType", node=shape, exists=True) and cmds.getAttr(shape + ".aiSubdivType") == 0:
-            cmds.setAttr(shape + ".aiSubdivType", 1)       # 1 = catclark
-            cmds.setAttr(shape + ".aiSubdivIterations", 2)
-            subdivided.append(shape.split("|")[-1])
-    note = (" (turned on Arnold subdivision on " + ", ".join(subdivided) + ")") if subdivided else ""
-    if others: # override was on: the old displacement was unplugged (connectAttr force=True), not deleted
-        note += " (replaced the existing displacement " + ", ".join(others) + "; it is still in the scene, just unplugged)"
-    return ("OK: Connected " + output + " to " + displacement + ".displacement and " + displacement + " to " +
-            ", ".join(sg + ".displacementShader" for sg in shading_groups) + note)
 
 def cte_connect_opacity(material, texture_path, channel):
     # Connects the opacity map to the material's opacity.
@@ -376,8 +317,6 @@ def cte_connect_masks(material_names, items):
             results.append(cte_connect_ao(material, item["path"], item["channel"]))
         elif item["role"] == "opacity":
             results.append(cte_connect_opacity(material, item["path"], item["channel"]))
-        elif item["role"] == "height":
-            results.append(cte_connect_height(material, item["path"], item["channel"], item.get("override", False)))
     # One reply for all of them: "OK" only if every connection worked
     status = "OK" if all(r.startswith("OK") for r in results) else "ERROR"
     return status + ": " + "\\n".join(r.split(": ", 1)[-1] for r in results)
@@ -517,7 +456,6 @@ MASK_ROLES = {
     "roughness": ("roughness",),
     "ao": ("ambient_occlusion", "ao_mixed"),
     "opacity": ("opacity",),
-    "height": ("height",),
 }
 
 def find_mask_items(files, preset_url):
@@ -538,7 +476,7 @@ def find_mask_items(files, preset_url):
     if not items:
         for role, words in (("metallic", ("metallic", "metalness")), ("roughness", ("roughness",)),
                             ("ao", ("ambientocclusion", "ambient_occlusion", "_ao", "occlusion")),
-                            ("opacity", ("opacity",)), ("height", ("height", "displacement"))):
+                            ("opacity", ("opacity",))):
             path = find_texture_file(files, words)
             if path:
                 items.append({"role": role, "path": path, "channel": "L"})
@@ -568,7 +506,7 @@ def normal_is_directx(preset_url):
                     return True
     return False
 
-def export_textures(export_folder="", export_preset_url="", connect_maya=False, export_all=False, udims=False, override_displacement=False) : #defines a function called "export_textures". The inputs come from the window ("" if not chosen). connect_maya is True when the Maya checkbox is ticked, export_all when "Export all texture sets" is chosen, udims when "Export as UDIMs" is ticked, override_displacement when "Override existing displacement" is ticked.
+def export_textures(export_folder="", export_preset_url="", connect_maya=False, export_all=False, udims=False) : #defines a function called "export_textures". The inputs come from the window ("" if not chosen). connect_maya is True when the Maya checkbox is ticked, export_all when "Export all texture sets" is chosen, udims when "Export as UDIMs" is ticked.
     # Verify if a project is open before trying to export something
     if not substance_painter.project.is_open() :
         QtWidgets.QMessageBox.warning(
@@ -694,7 +632,7 @@ def export_textures(export_folder="", export_preset_url="", connect_maya=False, 
             continue
         try:
             ok, text = connect_texture_set_in_maya(texture_set_name, files, export_preset_url, invert_y,
-                                                   udims, override_displacement)
+                                                   udims)
         except OSError: #Maya isn't open, or its command port isn't open
             QtWidgets.QMessageBox.warning(
                 substance_painter.ui.get_main_window(),
@@ -725,7 +663,7 @@ def export_textures(export_folder="", export_preset_url="", connect_maya=False, 
             "Maya Connection Problem",
             "The textures were exported, but Maya reported a problem:\n\n" + message)
 
-def connect_texture_set_in_maya(texture_set_name, files, export_preset_url, invert_y, udims=False, override_displacement=False):
+def connect_texture_set_in_maya(texture_set_name, files, export_preset_url, invert_y, udims=False):
     #Connects one texture set's exported files to its Maya material.
     #Returns (True if everything worked, the text to show in the result box).
     if udims:
@@ -734,14 +672,6 @@ def connect_texture_set_in_maya(texture_set_name, files, export_preset_url, inve
     normal_file = find_texture_file(files, ("normal",))
     emissive_file = find_texture_file(files, ("emissive", "emission"))
     mask_items = find_mask_items(files, export_preset_url) #metallic, roughness and AO, read from the template
-    #The height map (displacement) is only connected when exporting UDIMs. When it is, Maya is also told
-    #whether it may replace a displacement the material already has.
-    height_skipped = not udims and any(item["role"] == "height" for item in mask_items)
-    if height_skipped:
-        mask_items = [item for item in mask_items if item["role"] != "height"]
-    for item in mask_items:
-        if item["role"] == "height":
-            item["override"] = override_displacement
     for item in mask_items:
         print("Template: " + texture_set_name + " " + item["role"] + " is channel " + item["channel"] + " of " + item["path"])
     if base_color_file is None and normal_file is None and emissive_file is None and not mask_items:
@@ -761,11 +691,7 @@ def connect_texture_set_in_maya(texture_set_name, files, export_preset_url, inve
         lines.append("No normal map was exported, so the normal was not connected.")
     if not emissive_file:
         lines.append("No emissive map was exported, so emission was not connected.")
-    if height_skipped:
-        lines.append("The height map was exported but not connected: height is only connected when \"Export as UDIMs\" is ticked.")
-    for role in ("metallic", "roughness", "ao", "opacity", "height"):
-        if role == "height" and height_skipped:
-            continue #already explained above
+    for role in ("metallic", "roughness", "ao", "opacity"):
         if not any(item["role"] == role for item in mask_items):
             lines.append("No " + role + " map was found in the template's exported files, so it was not connected.")
     return all(reply.startswith("OK") for reply in replies), "\n".join(lines)
@@ -902,29 +828,13 @@ def start_plugin(): #a function that is called automatically when the plugin is 
     udimCheckBox.toggled.connect(lambda checked: settings.setValue("export_udims", checked))
     layout.addWidget(udimCheckBox)
 
-    #--- The small "override" checkbox underneath, indented so it reads as part of the UDIM option ---
-    overrideRow = QtWidgets.QHBoxLayout()
-    overrideRow.addSpacing(22) #empty space on the left, the indent
-    overrideCheckBox = QtWidgets.QCheckBox("Override existing displacement")
-    smallFont = overrideCheckBox.font()
-    smallFont.setPointSizeF(smallFont.pointSizeF() * 0.9) #slightly smaller text, so it looks like a sub-option
-    overrideCheckBox.setFont(smallFont)
-    overrideCheckBox.setChecked(settings.value("override_displacement", False, type=bool))
-    overrideCheckBox.toggled.connect(lambda checked: settings.setValue("override_displacement", checked))
-    #Greyed out (can't be clicked) unless "Export as UDIMs" is ticked. setEnabled(False) greys a widget out.
-    overrideCheckBox.setEnabled(udimCheckBox.isChecked()) #matches the UDIM box when the window opens
-    udimCheckBox.toggled.connect(overrideCheckBox.setEnabled) #and follows it whenever the UDIM box is clicked
-    overrideRow.addWidget(overrideCheckBox)
-    layout.addLayout(overrideRow)
-
     #--- Export button ---
     exportButton = QtWidgets.QPushButton("Export Textures")
     #clicking the button runs the export, passing in the folder, the template, whether the Maya box is ticked,
     #whether "Export all texture sets" is chosen (currentIndex() == 1 is True for the second option),
-    #and the two UDIM checkboxes
+    #and whether "Export as UDIMs" is ticked
     exportButton.clicked.connect(lambda: export_textures(folderBox.text(), chosenPreset["url"], mayaCheckBox.isChecked(),
-                                                         scopeMenu.currentIndex() == 1, udimCheckBox.isChecked(),
-                                                         overrideCheckBox.isChecked()))
+                                                         scopeMenu.currentIndex() == 1, udimCheckBox.isChecked()))
     layout.addWidget(exportButton)
     layout.addStretch() #pushes everything to the top of the window
 
