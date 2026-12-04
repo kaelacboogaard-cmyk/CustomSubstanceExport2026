@@ -34,6 +34,7 @@ MAYA_PORT = 7001
 #find the material and connect the base color and normal textures to it. It is plain text here in Painter.
 MAYA_CODE = '''
 import maya.cmds as cmds
+import re
 
 def cte_connect(source, destination, force=True):
     # Connects two attributes, but skips it if they are already connected (avoids warnings when re-exporting)
@@ -71,7 +72,11 @@ def cte_raw_space():
     return "Raw"
 
 def cte_set_file(file_node, texture_path, color_space):
-    # Points the file node at the exported texture and sets its color space
+    # Points the file node at the exported texture and sets its color space.
+    # A path with the <UDIM> tag (e.g. Bronze_Mat_BaseColor.<UDIM>.png) means one image per UV tile, so the
+    # node's UV Tiling Mode is set to "UDIM (Mari)" (3) and Maya loads every tile. Otherwise it is set back
+    # to "Off" (0), so the same node works when switching between UDIM and normal exports.
+    cmds.setAttr(file_node + ".uvTilingMode", 3 if "<UDIM>" in texture_path else 0)
     cmds.setAttr(file_node + ".fileTextureName", texture_path, type="string")
     try:
         cmds.setAttr(file_node + ".ignoreColorSpaceFileRules", True) # stops Maya's rules from changing it back
@@ -203,12 +208,18 @@ def cte_connect_emissive(material_names, texture_path):
         cmds.setAttr(material + "." + weight, 1.0)
     return "OK: Connected " + file_node + ".outColor to " + node + ".input1 and " + node + ".output to " + target
 
+def cte_without_tile(path):
+    # The path without its UDIM tile part, so "X_ORM.<UDIM>.png", "X_ORM.1001.png" and "X_ORM.png" all count as
+    # the same image. Switching between UDIM and normal exports then reuses the same file node.
+    path = path.replace("\\\\", "/").lower()
+    return re.sub(r"[._](<udim>|1\\d{3})(?=\\.[^./]+$)", "", path)
+
 def cte_data_file_node(material, texture_path, channel="L"):
-    # Finds a file node that already loads this exact image (so a packed ORM image is loaded only once
+    # Finds a file node that already loads this image (so a packed ORM image is loaded only once
     # and reused for AO, roughness and metallic), or makes a new one. Data maps are Raw.
-    wanted = texture_path.replace("\\\\", "/").lower()
+    wanted = cte_without_tile(texture_path)
     for node in cmds.ls(type="file"):
-        if (cmds.getAttr(node + ".fileTextureName") or "").replace("\\\\", "/").lower() == wanted:
+        if cte_without_tile(cmds.getAttr(node + ".fileTextureName") or "") == wanted:
             # Only the alpha channel is used from an image that is already loaded, e.g. opacity stored in the
             # base color's alpha. Alpha is never color converted, so keep that image's color space (sRGB for a
             # base color); switching it to Raw would wash out the base color.
@@ -218,6 +229,7 @@ def cte_data_file_node(material, texture_path, channel="L"):
             break
     else: # the for loop finished without break: no file node has this image yet
         stem = texture_path.replace("\\\\", "/").split("/")[-1].rsplit(".", 1)[0] # file name without folder or extension
+        stem = re.sub(r"[._](<UDIM>|1\\d{3})$", "", stem) # and without the tile part ("<" isn't allowed in node names)
         file_node = cte_make_file_node(stem)
     cte_set_file(file_node, texture_path, cte_raw_space())
     return file_node
@@ -252,6 +264,79 @@ def cte_connect_ao(material, texture_path, channel):
     cte_connect(output, material + "." + attribute, force=True)
     return "OK: Connected " + output + " to " + material + "." + attribute
 
+def cte_shading_groups(material):
+    # The shading groups (shadingEngine nodes) this material is plugged into. A shading group is what
+    # links a material to meshes, and it is also where displacement is plugged in.
+    return cmds.listConnections(material + ".outColor", type="shadingEngine") or []
+
+def cte_material_shapes(material):
+    # Every mesh shape that uses this material, found through its shading groups
+    shapes = []
+    for shading_group in cte_shading_groups(material):
+        for member in cmds.ls(cmds.sets(shading_group, query=True) or [], objectsOnly=True):
+            # a member can be a shape, or a transform whose shapes we need
+            shapes += [member] if cmds.objectType(member, isAType="shape") else (cmds.listRelatives(member, shapes=True, fullPath=True) or [])
+    return sorted(set(shapes))
+
+def cte_connect_height(material, texture_path, channel, override=False):
+    # Connects the height map as displacement:
+    #   height file --(grayscale)--> displacement [<material>_Displacement] --> shading group's Displacement Mat.
+    # override: if the shading group already has a displacement that this plugin didn't make, replace it
+    # (True) or leave it alone (False).
+    shading_groups = cte_shading_groups(material)
+    if not shading_groups:
+        return "ERROR: The material " + material + " isn't assigned to any mesh, so there is no shading group to add displacement to."
+
+    # What is already plugged into the shading group's Displacement Mat. slot
+    existing = []
+    for shading_group in shading_groups:
+        for node in cmds.listConnections(shading_group + ".displacementShader", source=True, destination=False) or []:
+            if node not in existing:
+                existing.append(node)
+    own_name = material.split(":")[-1] + "_Displacement" # the name this plugin gives its displacement node
+    own = [node for node in existing if node.split(":")[-1].startswith(own_name) and cmds.nodeType(node) == "displacementShader"]
+    others = [node for node in existing if node not in own]
+    if others and not override:
+        return ("OK: " + material + " already has displacement (" + ", ".join(others) + "), so it was kept and the height map "
+                "was not connected. Tick \\"Override existing displacement\\" to replace it.")
+
+    file_node = cte_data_file_node(material, texture_path, channel) # height is data, so Raw
+    output = file_node + "." + CTE_CHANNEL_OUTPUT.get(channel, "outColorR")
+
+    # Reuses this plugin's displacement node from an earlier export, or makes a new one
+    if own:
+        displacement = own[0]
+    else:
+        displacement = cmds.shadingNode("displacementShader", asShader=True, name=material + "_Displacement")
+        # How far the surface moves for white (in scene units). Small to start; change it on this node to taste.
+        # Only set on a new node, so a Scale you adjusted is kept when re-exporting.
+        cmds.setAttr(displacement + ".scale", 0.1)
+    # Painter's height maps use mid-grey (0.5) for "no height", so 0.5 is the zero point
+    if cmds.attributeQuery("aiDisplacementZeroValue", node=displacement, exists=True):
+        cmds.setAttr(displacement + ".aiDisplacementZeroValue", 0.5)
+    # Auto Bump adds the fine height detail as bump, so it shows even where the mesh isn't subdivided enough
+    if cmds.attributeQuery("aiDisplacementAutoBump", node=displacement, exists=True):
+        cmds.setAttr(displacement + ".aiDisplacementAutoBump", True)
+
+    cte_connect(output, displacement + ".displacement", force=True)
+    for shading_group in shading_groups:
+        cte_connect(displacement + ".displacement", shading_group + ".displacementShader", force=True)
+
+    # Arnold can only displace the points a mesh has. If a mesh has no subdivision, turn on 2 levels of
+    # Catmull-Clark subdivision so the height map has enough detail to work with. Meshes you already set
+    # up subdivision on are left alone.
+    subdivided = []
+    for shape in cte_material_shapes(material):
+        if cmds.attributeQuery("aiSubdivType", node=shape, exists=True) and cmds.getAttr(shape + ".aiSubdivType") == 0:
+            cmds.setAttr(shape + ".aiSubdivType", 1)       # 1 = catclark
+            cmds.setAttr(shape + ".aiSubdivIterations", 2)
+            subdivided.append(shape.split("|")[-1])
+    note = (" (turned on Arnold subdivision on " + ", ".join(subdivided) + ")") if subdivided else ""
+    if others: # override was on: the old displacement was unplugged (connectAttr force=True), not deleted
+        note += " (replaced the existing displacement " + ", ".join(others) + "; it is still in the scene, just unplugged)"
+    return ("OK: Connected " + output + " to " + displacement + ".displacement and " + displacement + " to " +
+            ", ".join(sg + ".displacementShader" for sg in shading_groups) + note)
+
 def cte_connect_opacity(material, texture_path, channel):
     # Connects the opacity map to the material's opacity.
     # aiStandardSurface / standardSurface: "opacity" is a color (R, G, B), so the one grayscale channel goes to all three.
@@ -268,13 +353,8 @@ def cte_connect_opacity(material, texture_path, channel):
 
     # Arnold renders every mesh as fully solid unless its "Opaque" setting (aiOpaque) is turned off,
     # so the opacity map would do nothing. This turns it off on every mesh that uses this material.
-    shapes = []
-    for shading_group in cmds.listConnections(material + ".outColor", type="shadingEngine") or []:
-        for member in cmds.ls(cmds.sets(shading_group, query=True) or [], objectsOnly=True):
-            # a member can be a shape, or a transform whose shapes we need
-            shapes += [member] if cmds.objectType(member, isAType="shape") else (cmds.listRelatives(member, shapes=True, fullPath=True) or [])
     changed = []
-    for shape in set(shapes):
+    for shape in cte_material_shapes(material):
         if cmds.attributeQuery("aiOpaque", node=shape, exists=True) and cmds.getAttr(shape + ".aiOpaque"):
             cmds.setAttr(shape + ".aiOpaque", False)
             changed.append(shape.split("|")[-1])
@@ -296,6 +376,8 @@ def cte_connect_masks(material_names, items):
             results.append(cte_connect_ao(material, item["path"], item["channel"]))
         elif item["role"] == "opacity":
             results.append(cte_connect_opacity(material, item["path"], item["channel"]))
+        elif item["role"] == "height":
+            results.append(cte_connect_height(material, item["path"], item["channel"], item.get("override", False)))
     # One reply for all of them: "OK" only if every connection worked
     status = "OK" if all(r.startswith("OK") for r in results) else "ERROR"
     return status + ": " + "\\n".join(r.split(": ", 1)[-1] for r in results)
@@ -409,7 +491,25 @@ def file_matches_pattern(path, pattern):
     pattern = os.path.basename(pattern.replace("\\", "/"))
     #\$[A-Za-z]+ means "$ followed by letters": $textureSet in "$textureSet_ORM" stops before the "_"
     regex = ".*".join(re.escape(part) for part in re.split(r"\$[A-Za-z]+", pattern)) #re.escape treats the rest as plain text
+    #UDIM files have the tile added to the end (".1001" or "_1001", or "<UDIM>" once tiles are merged), so allow that too.
+    #(?: ... )? means "optionally this", and \d{4} means four digits.
+    regex += r"(?:[._](?:\d{4}|<UDIM>))?"
     return re.fullmatch(regex, stem, re.IGNORECASE) is not None
+
+#Finds a UDIM tile number at the end of a file name, e.g. the "1001" in "Bronze_Mat_BaseColor.1001.png".
+#UDIM tiles are numbered 1001 and up, so it's a "1" followed by three digits, after a "." or "_".
+UDIM_TILE = re.compile(r"([._])(1\d{3})(\.[^./\\]+)$")
+
+def merge_udim_tiles(files):
+    #Painter writes one file per UV tile. Maya only needs one path per map, with the tile number replaced by
+    #the <UDIM> tag (e.g. ".../Bronze_Mat_BaseColor.<UDIM>.png"); Maya then loads every tile itself.
+    #Turns the list of tile files into that shorter list, keeping the original order.
+    merged = []
+    for path in files:
+        path = UDIM_TILE.sub(r"\1<UDIM>\3", path.replace("\\", "/")) #\1 and \3 put back the "." and the extension
+        if path not in merged:
+            merged.append(path)
+    return merged
 
 #Which Painter source maps count as metallic, roughness or AO (lowercase)
 MASK_ROLES = {
@@ -417,6 +517,7 @@ MASK_ROLES = {
     "roughness": ("roughness",),
     "ao": ("ambient_occlusion", "ao_mixed"),
     "opacity": ("opacity",),
+    "height": ("height",),
 }
 
 def find_mask_items(files, preset_url):
@@ -437,7 +538,7 @@ def find_mask_items(files, preset_url):
     if not items:
         for role, words in (("metallic", ("metallic", "metalness")), ("roughness", ("roughness",)),
                             ("ao", ("ambientocclusion", "ambient_occlusion", "_ao", "occlusion")),
-                            ("opacity", ("opacity",))):
+                            ("opacity", ("opacity",)), ("height", ("height", "displacement"))):
             path = find_texture_file(files, words)
             if path:
                 items.append({"role": role, "path": path, "channel": "L"})
@@ -467,7 +568,7 @@ def normal_is_directx(preset_url):
                     return True
     return False
 
-def export_textures(export_folder="", export_preset_url="", connect_maya=False, export_all=False) : #defines a function called "export_textures". The inputs come from the window ("" if not chosen). connect_maya is True when the Maya checkbox is ticked, export_all when "Export all texture sets" is chosen.
+def export_textures(export_folder="", export_preset_url="", connect_maya=False, export_all=False, udims=False, override_displacement=False) : #defines a function called "export_textures". The inputs come from the window ("" if not chosen). connect_maya is True when the Maya checkbox is ticked, export_all when "Export all texture sets" is chosen, udims when "Export as UDIMs" is ticked, override_displacement when "Override existing displacement" is ticked.
     # Verify if a project is open before trying to export something
     if not substance_painter.project.is_open() :
         QtWidgets.QMessageBox.warning(
@@ -514,13 +615,38 @@ def export_textures(export_folder="", export_preset_url="", connect_maya=False, 
 
     Path = export_folder + "/" #the folder the textures will be saved in
 
+    # UDIMs only exist in projects that use UV tiles (set when the project is created). Stop with a message if
+    # none of the texture sets being exported has them.
+    if udims and not any(substance_painter.textureset.TextureSet.from_name(item["rootPath"].split("/")[0]).has_uv_tiles()
+                         for item in export_list):
+        QtWidgets.QMessageBox.warning(
+            substance_painter.ui.get_main_window(),
+            "No UV Tiles",
+            "\"Export as UDIMs\" is ticked, but this project doesn't use the UV Tiles (UDIM) workflow, so there are "
+            "no tiles to export.\n\nUntick \"Export as UDIMs\", or create the project with \"Use UV Tile workflow\" on.")
+        return
+
+    preset_to_use = export_preset_url #the chosen output template
+    custom_presets = [ { "name" : "default", "maps" : [] } ] #an empty custom preset. Unused unless exporting UDIMs.
+    if udims:
+        # Each UV tile is exported as its own image, and the tile number has to be in the file name, e.g.
+        # Bronze_Mat_BaseColor.1001.png, Bronze_Mat_BaseColor.1002.png. That's the naming Maya looks for.
+        # If the template's file names don't have $udim, this makes a copy of the template with ".$udim" added.
+        udim_maps = read_template_maps(export_preset_url)
+        if udim_maps: #a template we could read (predefined ones can't be, and Painter names their tiles itself)
+            for output_map in udim_maps:
+                if "$udim" not in output_map.get("fileName", ""):
+                    output_map["fileName"] = output_map.get("fileName", "") + ".$udim"
+            custom_presets = [ { "name" : "udim", "maps" : udim_maps } ]
+            preset_to_use = "udim" #use the copy, by its name
+
     # This is a dictionary that contains all the export settings that Painter needs.
     config = {
         "exportShaderParams"  : False, #export only the textures, not shader settings
         "exportPath" : Path, #the folder to export the textures to using the defined path vairable above.
         "exportList" : export_list, #which texture sets to export: the current one, or all of them (built above)
-        "exportPresets" : [ { "name" : "default", "maps" : [] } ],  #an empty custom preset. Currently unused.
-        "defaultExportPreset" : export_preset_url, #tells Painter which output template to use: the one chosen in the window.
+        "exportPresets" : custom_presets, #the UDIM copy of the template, when exporting UDIMs
+        "defaultExportPreset" : preset_to_use, #tells Painter which output template to use: the one chosen in the window (or its UDIM copy).
         "exportParameters" : [
             {
                 "parameters" : { "paddingAlgorithm": "infinite" } #fills the empty space around uv islands by stretching edge colours outward to prevent visible seams.
@@ -567,7 +693,8 @@ def export_textures(export_folder="", export_preset_url="", connect_maya=False, 
         if not files: #nothing was exported for this texture set
             continue
         try:
-            ok, text = connect_texture_set_in_maya(texture_set_name, files, export_preset_url, invert_y)
+            ok, text = connect_texture_set_in_maya(texture_set_name, files, export_preset_url, invert_y,
+                                                   udims, override_displacement)
         except OSError: #Maya isn't open, or its command port isn't open
             QtWidgets.QMessageBox.warning(
                 substance_painter.ui.get_main_window(),
@@ -598,13 +725,23 @@ def export_textures(export_folder="", export_preset_url="", connect_maya=False, 
             "Maya Connection Problem",
             "The textures were exported, but Maya reported a problem:\n\n" + message)
 
-def connect_texture_set_in_maya(texture_set_name, files, export_preset_url, invert_y):
+def connect_texture_set_in_maya(texture_set_name, files, export_preset_url, invert_y, udims=False, override_displacement=False):
     #Connects one texture set's exported files to its Maya material.
     #Returns (True if everything worked, the text to show in the result box).
+    if udims:
+        files = merge_udim_tiles(files) #one <UDIM> path per map instead of one file per tile
     base_color_file = find_texture_file(files, ("basecolor", "base_color", "albedo", "diffuse"))
     normal_file = find_texture_file(files, ("normal",))
     emissive_file = find_texture_file(files, ("emissive", "emission"))
     mask_items = find_mask_items(files, export_preset_url) #metallic, roughness and AO, read from the template
+    #The height map (displacement) is only connected when exporting UDIMs. When it is, Maya is also told
+    #whether it may replace a displacement the material already has.
+    height_skipped = not udims and any(item["role"] == "height" for item in mask_items)
+    if height_skipped:
+        mask_items = [item for item in mask_items if item["role"] != "height"]
+    for item in mask_items:
+        if item["role"] == "height":
+            item["override"] = override_displacement
     for item in mask_items:
         print("Template: " + texture_set_name + " " + item["role"] + " is channel " + item["channel"] + " of " + item["path"])
     if base_color_file is None and normal_file is None and emissive_file is None and not mask_items:
@@ -624,7 +761,11 @@ def connect_texture_set_in_maya(texture_set_name, files, export_preset_url, inve
         lines.append("No normal map was exported, so the normal was not connected.")
     if not emissive_file:
         lines.append("No emissive map was exported, so emission was not connected.")
-    for role in ("metallic", "roughness", "ao", "opacity"):
+    if height_skipped:
+        lines.append("The height map was exported but not connected: height is only connected when \"Export as UDIMs\" is ticked.")
+    for role in ("metallic", "roughness", "ao", "opacity", "height"):
+        if role == "height" and height_skipped:
+            continue #already explained above
         if not any(item["role"] == role for item in mask_items):
             lines.append("No " + role + " map was found in the template's exported files, so it was not connected.")
     return all(reply.startswith("OK") for reply in replies), "\n".join(lines)
@@ -755,12 +896,35 @@ def start_plugin(): #a function that is called automatically when the plugin is 
     mayaCheckBox.toggled.connect(lambda checked: settings.setValue("connect_maya", checked)) #remembers the choice
     layout.addWidget(mayaCheckBox)
 
+    #--- UDIM checkbox: exports one image per UV tile, and sets the Maya file nodes to UDIM mode ---
+    udimCheckBox = QtWidgets.QCheckBox("Export as UDIMs")
+    udimCheckBox.setChecked(settings.value("export_udims", False, type=bool))
+    udimCheckBox.toggled.connect(lambda checked: settings.setValue("export_udims", checked))
+    layout.addWidget(udimCheckBox)
+
+    #--- The small "override" checkbox underneath, indented so it reads as part of the UDIM option ---
+    overrideRow = QtWidgets.QHBoxLayout()
+    overrideRow.addSpacing(22) #empty space on the left, the indent
+    overrideCheckBox = QtWidgets.QCheckBox("Override existing displacement")
+    smallFont = overrideCheckBox.font()
+    smallFont.setPointSizeF(smallFont.pointSizeF() * 0.9) #slightly smaller text, so it looks like a sub-option
+    overrideCheckBox.setFont(smallFont)
+    overrideCheckBox.setChecked(settings.value("override_displacement", False, type=bool))
+    overrideCheckBox.toggled.connect(lambda checked: settings.setValue("override_displacement", checked))
+    #Greyed out (can't be clicked) unless "Export as UDIMs" is ticked. setEnabled(False) greys a widget out.
+    overrideCheckBox.setEnabled(udimCheckBox.isChecked()) #matches the UDIM box when the window opens
+    udimCheckBox.toggled.connect(overrideCheckBox.setEnabled) #and follows it whenever the UDIM box is clicked
+    overrideRow.addWidget(overrideCheckBox)
+    layout.addLayout(overrideRow)
+
     #--- Export button ---
     exportButton = QtWidgets.QPushButton("Export Textures")
     #clicking the button runs the export, passing in the folder, the template, whether the Maya box is ticked,
-    #and whether "Export all texture sets" is chosen (currentIndex() == 1 is True for the second option)
+    #whether "Export all texture sets" is chosen (currentIndex() == 1 is True for the second option),
+    #and the two UDIM checkboxes
     exportButton.clicked.connect(lambda: export_textures(folderBox.text(), chosenPreset["url"], mayaCheckBox.isChecked(),
-                                                         scopeMenu.currentIndex() == 1))
+                                                         scopeMenu.currentIndex() == 1, udimCheckBox.isChecked(),
+                                                         overrideCheckBox.isChecked()))
     layout.addWidget(exportButton)
     layout.addStretch() #pushes everything to the top of the window
 
