@@ -464,6 +464,31 @@ def show_emission_window_in_maya():
     #Returns Maya's reply as text.
     return send_to_maya("__import__('__main__').cte_run('cte_show_emission_window')")
 
+def open_emission_window():
+    #Runs when the "Emission Strength Window" button in the panel is clicked. Opens (or brings back) the
+    #window in Maya, without exporting anything. Shows a message box in Painter if something goes wrong.
+    try:
+        send_maya_code() #Maya may have been restarted since the last export, so send the cte_ functions again
+        reply = show_emission_window_in_maya()
+    except OSError: #Maya isn't open, or its command port isn't open
+        QtWidgets.QMessageBox.warning(
+            substance_painter.ui.get_main_window(),
+            "Can't Reach Maya",
+            "Painter couldn't connect to Maya.\n\n"
+            "Make sure Maya is open, then run this in Maya's Script Editor (Python tab):\n\n"
+            "import maya.cmds as cmds\n"
+            "cmds.commandPort(name=\":" + str(MAYA_PORT) + "\", sourceType=\"python\")")
+        return
+    print("Maya: " + reply)
+    if not reply.startswith("OK"):
+        QtWidgets.QMessageBox.warning(substance_painter.ui.get_main_window(), "Emission Strength Window",
+                                      reply.split(": ", 1)[-1])
+    elif "not opened" in reply: #Maya answered, but no material has an emission strength node yet
+        QtWidgets.QMessageBox.information(substance_painter.ui.get_main_window(), "Emission Strength Window",
+                                          reply.split(": ", 1)[-1] + "\n\nExport with \"Connect Textures to Material in Maya\" "
+                                          "ticked and an emissive map in your template first.")
+    #when it worked, the window simply appears in Maya, so no message box is needed
+
 def read_template_maps(preset_url):
     #Gets the output template's list of maps. Each map has a "fileName" pattern (e.g. "$textureSet_ORM") and
     #"channels", each saying which image channel ("R", "G", "B", "A" or "L" for grayscale) holds which
@@ -947,6 +972,12 @@ def start_plugin(): #a function that is called automatically when the plugin is 
     buttonRow.addWidget(exportButton, 1) #the 1 lets the Export button take up the spare width
     buttonRow.addWidget(refreshButton)
     layout.addLayout(buttonRow)
+
+    #--- Emission button: opens the Emission Strength window in Maya again, e.g. after you closed it ---
+    emissionButton = QtWidgets.QPushButton("Open Emission Strength Window in Maya")
+    emissionButton.setToolTip("Brings back Maya's Emission Strength slider window. Nothing is exported.")
+    emissionButton.clicked.connect(open_emission_window)
+    layout.addWidget(emissionButton)
     layout.addStretch() #pushes everything to the top of the window
 
     #Turns the widget into a dockable Painter window, like the Layers or Properties windows.
