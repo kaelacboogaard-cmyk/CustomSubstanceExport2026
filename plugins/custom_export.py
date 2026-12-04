@@ -353,6 +353,54 @@ def cte_connect_normal(material_names, texture_path, invert_y):
     return ("OK: Connected " + file_node + ".outColor to " + normal_node + ".input and " + normal_node +
             ".outValue to " + material + ".normalCamera" + (" (Invert Y on, for DirectX)" if invert_y else ""))
 
+# The material inputs this plugin connects textures to. Used by Refresh to find the old texture nodes.
+CTE_MANAGED_INPUTS = ("baseColor", "color", "normalCamera", "metalness", "baseMetalness", "specularRoughness",
+                      "opacity", "geometryOpacity", "emissionColor")
+# Nodes the plugin puts between a texture and the material (normal map, emission strength, the old AO multiply,
+# a bump node). Refresh looks through these to find the file textures behind them, and keeps the nodes themselves.
+CTE_IN_BETWEEN_TYPES = ("aiNormalMap", "bump2d", "multiplyDivide")
+
+def cte_clear_material(material_names):
+    # Refresh, step 1: deletes the file texture nodes (and their place2dTexture nodes) plugged into this
+    # material's base color, normal, metalness, roughness, opacity, emission and AO inputs, so the connect
+    # functions build brand new ones. New file nodes always load the image fresh from disk.
+    # aiNormalMap and the Emission Strength node are kept, so Invert Y and your Strength value stay as they are.
+    material = cte_find_material(material_names)
+    if not material:
+        return "ERROR: No material named " + " or ".join(material_names) + " was found in the open Maya scene."
+
+    # connections=True, plugs=True gives pairs: [material input, what feeds it, material input, what feeds it, ...]
+    pairs = cmds.listConnections(material, source=True, destination=False, connections=True, plugs=True) or []
+    sources = []
+    for destination, source in zip(pairs[0::2], pairs[1::2]):
+        attribute = destination.split(".", 1)[1]
+        # startswith also catches the child inputs, e.g. opacityR or emissionColorG
+        if attribute.startswith(CTE_MANAGED_INPUTS) or "occlusion" in attribute.lower():
+            node = source.split(".")[0]
+            if node not in sources:
+                sources.append(node)
+
+    files = []
+    for node in sources:
+        if cmds.nodeType(node) == "file":
+            files.append(node)
+        elif cmds.nodeType(node) in CTE_IN_BETWEEN_TYPES: # look one step further back, through the in-between node
+            files += cmds.listConnections(node, source=True, destination=False, type="file") or []
+    files = sorted(set(files))
+
+    deleted = []
+    for file_node in files:
+        place_nodes = cmds.listConnections(file_node, source=True, destination=False, type="place2dTexture") or []
+        cmds.delete(file_node)
+        deleted.append(file_node)
+        for place in set(place_nodes):
+            # only delete the place2dTexture if no other file texture still uses it
+            if cmds.objExists(place) and not cmds.listConnections(place, destination=True, source=False, type="file"):
+                cmds.delete(place)
+    if not deleted:
+        return "OK: " + material + " had no texture nodes to remove."
+    return "OK: Removed the old texture nodes from " + material + ": " + ", ".join(deleted)
+
 def cte_run(function_name, *args):
     # Runs one of the functions above. If anything goes wrong inside Maya, it returns the error as text
     # (starting with "ERROR:") so Painter can show it, instead of the error only appearing in Maya.
@@ -378,13 +426,15 @@ def send_maya_code():
     encoded = base64.b64encode(MAYA_CODE.encode("utf-8")).decode("ascii")
     send_to_maya("import base64; exec(base64.b64decode('" + encoded + "').decode('utf-8'), __import__('__main__').__dict__)")
 
-def connect_textures_in_maya(material_names, base_color_path, normal_path, invert_y, mask_items, emissive_path):
+def connect_textures_in_maya(material_names, base_color_path, normal_path, invert_y, mask_items, emissive_path, refresh=False):
     #Step 1: makes sure Maya has the cte_ functions
     send_maya_code()
 
     #Step 2: calls the functions in Maya for each texture that was found. repr() adds quotes and escapes,
     #so names and paths are sent safely. Each reply is collected in a list.
     replies = []
+    if refresh: #Refresh: delete the material's old texture nodes first, so everything below is rebuilt from scratch
+        replies.append(send_to_maya("__import__('__main__').cte_run('cte_clear_material', " + repr(material_names) + ")"))
     if base_color_path:
         replies.append(send_to_maya("__import__('__main__').cte_run('cte_connect_base_color', " +
                                     repr(material_names) + ", " + repr(base_color_path) + ")"))
@@ -506,7 +556,7 @@ def normal_is_directx(preset_url):
                     return True
     return False
 
-def export_textures(export_folder="", export_preset_url="", connect_maya=False, export_all=False, udims=False) : #defines a function called "export_textures". The inputs come from the window ("" if not chosen). connect_maya is True when the Maya checkbox is ticked, export_all when "Export all texture sets" is chosen, udims when "Export as UDIMs" is ticked.
+def export_textures(export_folder="", export_preset_url="", connect_maya=False, export_all=False, udims=False, refresh=False) : #defines a function called "export_textures". The inputs come from the window ("" if not chosen). connect_maya is True when the Maya checkbox is ticked, export_all when "Export all texture sets" is chosen, udims when "Export as UDIMs" is ticked, refresh when the Refresh button is on.
     # Verify if a project is open before trying to export something
     if not substance_painter.project.is_open() :
         QtWidgets.QMessageBox.warning(
@@ -538,6 +588,18 @@ def export_textures(export_folder="", export_preset_url="", connect_maya=False, 
         # only the texture set currently being worked in. str(stack) turns the active stack into its name
         stack = substance_painter.textureset.get_active_stack()
         export_list = [ { "rootPath" : str(stack) } ]
+
+    # Refresh always connects in Maya (that's its whole job), and asks first because it deletes nodes there
+    if refresh:
+        connect_maya = True
+        answer = QtWidgets.QMessageBox.question(
+            substance_painter.ui.get_main_window(),
+            "Refresh Textures in Maya",
+            "This exports the textures again, then in Maya DELETES the file texture nodes on the matching materials "
+            "and builds new ones:\n\n" + "\n".join("- " + item["rootPath"] for item in export_list) +
+            "\n\nThe normal map and Emission Strength nodes are kept.\n\nContinue?")
+        if answer != QtWidgets.QMessageBox.StandardButton.Yes: #clicked No or closed the box
+            return
 
     print( "Preset:" )
     print( export_preset_url )
@@ -632,7 +694,7 @@ def export_textures(export_folder="", export_preset_url="", connect_maya=False, 
             continue
         try:
             ok, text = connect_texture_set_in_maya(texture_set_name, files, export_preset_url, invert_y,
-                                                   udims)
+                                                   udims, refresh)
         except OSError: #Maya isn't open, or its command port isn't open
             QtWidgets.QMessageBox.warning(
                 substance_painter.ui.get_main_window(),
@@ -663,7 +725,7 @@ def export_textures(export_folder="", export_preset_url="", connect_maya=False, 
             "Maya Connection Problem",
             "The textures were exported, but Maya reported a problem:\n\n" + message)
 
-def connect_texture_set_in_maya(texture_set_name, files, export_preset_url, invert_y, udims=False):
+def connect_texture_set_in_maya(texture_set_name, files, export_preset_url, invert_y, udims=False, refresh=False):
     #Connects one texture set's exported files to its Maya material.
     #Returns (True if everything worked, the text to show in the result box).
     if udims:
@@ -679,7 +741,7 @@ def connect_texture_set_in_maya(texture_set_name, files, export_preset_url, inve
 
     material_names = maya_material_names(texture_set_name)
     replies = connect_textures_in_maya(material_names, base_color_file, normal_file, invert_y, mask_items,
-                                       emissive_file)
+                                       emissive_file, refresh)
     for reply in replies:
         print("Maya: " + texture_set_name + ": " + reply) #writes each of Maya's replies in Painter's log window
 
@@ -828,14 +890,39 @@ def start_plugin(): #a function that is called automatically when the plugin is 
     udimCheckBox.toggled.connect(lambda checked: settings.setValue("export_udims", checked))
     layout.addWidget(udimCheckBox)
 
-    #--- Export button ---
+    #--- Export button, with a Refresh button beside it ---
+    buttonRow = QtWidgets.QHBoxLayout() #places the two buttons side by side
     exportButton = QtWidgets.QPushButton("Export Textures")
+    #Refresh is an on/off button (setCheckable): click once to turn Refresh mode on, again to turn it off.
+    refreshButton = QtWidgets.QPushButton("Refresh")
+    refreshButton.setCheckable(True)
+    refreshButton.setToolTip("Refresh mode: the big button re-exports the textures, deletes the old file texture nodes "
+                             "on the Maya materials and connects new ones.")
+
+    mayaChoice = {"checked": mayaCheckBox.isChecked()} #remembers the Maya checkbox while Refresh mode is on
+    def set_refresh_mode(on):
+        #In Refresh mode the Export button becomes the Refresh button, using the "Texture sets:" choice above
+        #(current texture set or all of them).
+        exportButton.setText("Refresh Textures in Maya" if on else "Export Textures")
+        if on:
+            #Refresh always connects in Maya, so the Maya checkbox is ticked and greyed out (it can't be changed)
+            mayaChoice["checked"] = mayaCheckBox.isChecked()
+            mayaCheckBox.setChecked(True)
+            mayaCheckBox.setEnabled(False)
+        else:
+            mayaCheckBox.setEnabled(True)
+            mayaCheckBox.setChecked(mayaChoice["checked"]) #puts it back the way it was
+    refreshButton.toggled.connect(set_refresh_mode) #runs set_refresh_mode(True/False) each time Refresh is clicked
+
     #clicking the button runs the export, passing in the folder, the template, whether the Maya box is ticked,
     #whether "Export all texture sets" is chosen (currentIndex() == 1 is True for the second option),
-    #and whether "Export as UDIMs" is ticked
+    #whether "Export as UDIMs" is ticked, and whether Refresh mode is on
     exportButton.clicked.connect(lambda: export_textures(folderBox.text(), chosenPreset["url"], mayaCheckBox.isChecked(),
-                                                         scopeMenu.currentIndex() == 1, udimCheckBox.isChecked()))
-    layout.addWidget(exportButton)
+                                                         scopeMenu.currentIndex() == 1, udimCheckBox.isChecked(),
+                                                         refreshButton.isChecked()))
+    buttonRow.addWidget(exportButton, 1) #the 1 lets the Export button take up the spare width
+    buttonRow.addWidget(refreshButton)
+    layout.addLayout(buttonRow)
     layout.addStretch() #pushes everything to the top of the window
 
     #Turns the widget into a dockable Painter window, like the Layers or Properties windows.
