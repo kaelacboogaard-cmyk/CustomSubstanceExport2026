@@ -12,6 +12,7 @@ import substance_painter.resource #finds shelf assets, such as export presets.
 
 # PySide module to build custom UI
 from PySide6 import QtWidgets
+from PySide6 import QtGui #QtGui.QImageReader checks if an image has an alpha channel
 from PySide6.QtGui import QAction
 from PySide6.QtCore import QSettings #saves small values on the computer so they are remembered after Painter closes
 
@@ -725,15 +726,38 @@ def export_textures(export_folder="", export_preset_url="", connect_maya=False, 
             "Maya Connection Problem",
             "The textures were exported, but Maya reported a problem:\n\n" + message)
 
+def image_has_alpha(path):
+    #True if the image file has an alpha (transparency) channel. QImageReader only reads the file's header,
+    #so it's quick even for big textures. Returns False if the file can't be read.
+    reader = QtGui.QImageReader(path)
+    if not reader.canRead():
+        return False
+    image_format = reader.imageFormat() #the pixel format the file would load as, e.g. ARGB32 (with alpha) or RGB32
+    if image_format == QtGui.QImage.Format.Format_Invalid: #some file types don't say in the header,
+        return QtGui.QImage(path).hasAlphaChannel()        #so load the whole image to find out
+    return QtGui.QImage(1, 1, image_format).hasAlphaChannel() #a 1x1 test image in that format: does it have alpha?
+
 def connect_texture_set_in_maya(texture_set_name, files, export_preset_url, invert_y, udims=False, refresh=False):
     #Connects one texture set's exported files to its Maya material.
     #Returns (True if everything worked, the text to show in the result box).
+    tile_files = [f.replace("\\", "/") for f in files] #the real files on disk (one per tile when exporting UDIMs)
     if udims:
         files = merge_udim_tiles(files) #one <UDIM> path per map instead of one file per tile
     base_color_file = find_texture_file(files, ("basecolor", "base_color", "albedo", "diffuse"))
     normal_file = find_texture_file(files, ("normal",))
     emissive_file = find_texture_file(files, ("emissive", "emission"))
     mask_items = find_mask_items(files, export_preset_url) #metallic, roughness and AO, read from the template
+
+    #Some templates (like Painter's "PBR Metallic Roughness") don't export a separate opacity map: they store
+    #opacity in the base color image's alpha channel. If no opacity map was found, and the base color image
+    #has an alpha channel, that alpha is the opacity. Painter only writes the alpha when the texture set
+    #has an opacity channel, so a base color without opacity has no alpha and is skipped.
+    if base_color_file and not any(item["role"] == "opacity" for item in mask_items):
+        #the base color file on disk (with UDIMs, its first tile, since the <UDIM> path isn't a real file)
+        on_disk = next((f for f in tile_files if merge_udim_tiles([f])[0] == base_color_file), base_color_file)
+        if image_has_alpha(on_disk):
+            mask_items.append({"role": "opacity", "path": base_color_file, "channel": "A"})
+
     for item in mask_items:
         print("Template: " + texture_set_name + " " + item["role"] + " is channel " + item["channel"] + " of " + item["path"])
     if base_color_file is None and normal_file is None and emissive_file is None and not mask_items:
