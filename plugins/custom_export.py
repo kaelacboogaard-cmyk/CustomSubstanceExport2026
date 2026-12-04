@@ -203,12 +203,17 @@ def cte_connect_emissive(material_names, texture_path):
         cmds.setAttr(material + "." + weight, 1.0)
     return "OK: Connected " + file_node + ".outColor to " + node + ".input1 and " + node + ".output to " + target
 
-def cte_data_file_node(material, texture_path):
+def cte_data_file_node(material, texture_path, channel="L"):
     # Finds a file node that already loads this exact image (so a packed ORM image is loaded only once
-    # and reused for AO, roughness and metallic), or makes a new one. Data maps are always Raw.
+    # and reused for AO, roughness and metallic), or makes a new one. Data maps are Raw.
     wanted = texture_path.replace("\\\\", "/").lower()
     for node in cmds.ls(type="file"):
         if (cmds.getAttr(node + ".fileTextureName") or "").replace("\\\\", "/").lower() == wanted:
+            # Only the alpha channel is used from an image that is already loaded, e.g. opacity stored in the
+            # base color's alpha. Alpha is never color converted, so keep that image's color space (sRGB for a
+            # base color); switching it to Raw would wash out the base color.
+            if channel == "A":
+                return node
             file_node = node
             break
     else: # the for loop finished without break: no file node has this image yet
@@ -247,6 +252,35 @@ def cte_connect_ao(material, texture_path, channel):
     cte_connect(output, material + "." + attribute, force=True)
     return "OK: Connected " + output + " to " + material + "." + attribute
 
+def cte_connect_opacity(material, texture_path, channel):
+    # Connects the opacity map to the material's opacity.
+    # aiStandardSurface / standardSurface: "opacity" is a color (R, G, B), so the one grayscale channel goes to all three.
+    # OpenPBR: "geometryOpacity" is a single number, so the channel goes straight in.
+    attribute = cte_find_attribute(material, ("opacity", "geometryOpacity"))
+    if not attribute:
+        return "ERROR: The material " + material + " has no opacity attribute."
+    file_node = cte_data_file_node(material, texture_path, channel) # opacity is data (how see-through), so Raw
+    output = file_node + "." + CTE_CHANNEL_OUTPUT.get(channel, "outColorR")
+
+    children = cmds.attributeQuery(attribute, node=material, listChildren=True) or [] # e.g. opacityR, opacityG, opacityB
+    for target in (children or [attribute]):
+        cte_connect(output, material + "." + target, force=True)
+
+    # Arnold renders every mesh as fully solid unless its "Opaque" setting (aiOpaque) is turned off,
+    # so the opacity map would do nothing. This turns it off on every mesh that uses this material.
+    shapes = []
+    for shading_group in cmds.listConnections(material + ".outColor", type="shadingEngine") or []:
+        for member in cmds.ls(cmds.sets(shading_group, query=True) or [], objectsOnly=True):
+            # a member can be a shape, or a transform whose shapes we need
+            shapes += [member] if cmds.objectType(member, isAType="shape") else (cmds.listRelatives(member, shapes=True, fullPath=True) or [])
+    changed = []
+    for shape in set(shapes):
+        if cmds.attributeQuery("aiOpaque", node=shape, exists=True) and cmds.getAttr(shape + ".aiOpaque"):
+            cmds.setAttr(shape + ".aiOpaque", False)
+            changed.append(shape.split("|")[-1])
+    note = (" (turned off Arnold Opaque on " + ", ".join(changed) + ")") if changed else ""
+    return "OK: Connected " + output + " to " + material + "." + attribute + note
+
 def cte_connect_masks(material_names, items):
     # items is a list of dictionaries from Painter, one per map: {"role": "metallic", "path": "...", "channel": "B"}
     material = cte_find_material(material_names)
@@ -260,6 +294,8 @@ def cte_connect_masks(material_names, items):
             results.append(cte_connect_value(material, ("specularRoughness",), item["path"], item["channel"], "roughness"))
         elif item["role"] == "ao":
             results.append(cte_connect_ao(material, item["path"], item["channel"]))
+        elif item["role"] == "opacity":
+            results.append(cte_connect_opacity(material, item["path"], item["channel"]))
     # One reply for all of them: "OK" only if every connection worked
     status = "OK" if all(r.startswith("OK") for r in results) else "ERROR"
     return status + ": " + "\\n".join(r.split(": ", 1)[-1] for r in results)
@@ -380,6 +416,7 @@ MASK_ROLES = {
     "metallic": ("metallic",),
     "roughness": ("roughness",),
     "ao": ("ambient_occlusion", "ao_mixed"),
+    "opacity": ("opacity",),
 }
 
 def find_mask_items(files, preset_url):
@@ -399,7 +436,8 @@ def find_mask_items(files, preset_url):
     #Fallback if the template couldn't be read: look for separate grayscale files by name
     if not items:
         for role, words in (("metallic", ("metallic", "metalness")), ("roughness", ("roughness",)),
-                            ("ao", ("ambientocclusion", "ambient_occlusion", "_ao", "occlusion"))):
+                            ("ao", ("ambientocclusion", "ambient_occlusion", "_ao", "occlusion")),
+                            ("opacity", ("opacity",))):
             path = find_texture_file(files, words)
             if path:
                 items.append({"role": role, "path": path, "channel": "L"})
@@ -586,7 +624,7 @@ def connect_texture_set_in_maya(texture_set_name, files, export_preset_url, inve
         lines.append("No normal map was exported, so the normal was not connected.")
     if not emissive_file:
         lines.append("No emissive map was exported, so emission was not connected.")
-    for role in ("metallic", "roughness", "ao"):
+    for role in ("metallic", "roughness", "ao", "opacity"):
         if not any(item["role"] == role for item in mask_items):
             lines.append("No " + role + " map was found in the template's exported files, so it was not connected.")
     return all(reply.startswith("OK") for reply in replies), "\n".join(lines)
