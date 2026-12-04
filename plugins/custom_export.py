@@ -118,6 +118,91 @@ def cte_connect_base_color(material_names, texture_path):
     cte_connect(file_node + ".outColor", target, force=True)
     return "OK: Connected " + file_node + ".outColor to " + target
 
+# Emission attributes: the color (where the emissive texture goes) and the intensity (a number).
+# aiStandardSurface / standardSurface use emissionColor + emission; OpenPBR uses emissionColor + emissionLuminance.
+CTE_EMISSION_COLOR = ("emissionColor",)
+CTE_EMISSION_INTENSITY = ("emission", "emissionLuminance")
+
+def cte_strength_node(material):
+    # Returns the emission strength node feeding this material's emissionColor, or None if there isn't one.
+    # It is recognised by its custom "strength" attribute (see cte_connect_emissive).
+    if not cmds.attributeQuery("emissionColor", node=material, exists=True):
+        return None
+    sources = cmds.listConnections(material + ".emissionColor", source=True, destination=False) or []
+    if sources and cmds.attributeQuery("strength", node=sources[0], exists=True):
+        return sources[0]
+    return None
+
+def cte_show_emission_window():
+    # Opens a small Maya window with one slider per emission strength node.
+    # Each slider is linked to that node's Strength attribute: moving the slider changes the node,
+    # and changing the node in the Node Editor / Attribute Editor moves the slider.
+    window = "cteEmissionWindow" # a fixed name, so there is only ever one of these windows
+    if cmds.window(window, exists=True):
+        cmds.deleteUI(window) # closes the old one, so it is rebuilt with the current materials
+
+    # Finds every material that has an emission strength node
+    pairs = [] # (material, strength node)
+    for material in cmds.ls(materials=True):
+        node = cte_strength_node(material)
+        if node:
+            pairs.append((material, node))
+    if not pairs:
+        return "OK: No materials with an emissive texture, so the emission window was not opened."
+
+    cmds.window(window, title="Emission Strength", widthHeight=(420, 60 + 30 * len(pairs)))
+    cmds.columnLayout(adjustableColumn=True, rowSpacing=6, columnAttach=("both", 8))
+    cmds.text(label="Drag a slider to change how strongly each material glows.", align="left")
+    cmds.separator(style="in")
+    for material, node in pairs:
+        # attrFieldSliderGrp is a label, number field and slider that is linked to an attribute
+        cmds.attrFieldSliderGrp(attribute=node + ".strength", label=material,
+                                min=0.0, max=10.0, fieldMinValue=0.0, fieldMaxValue=1000.0,
+                                precision=2, columnWidth3=(140, 70, 190))
+    cmds.showWindow(window)
+    return "OK: Opened the Emission Strength window in Maya for " + ", ".join(material for material, node in pairs)
+
+def cte_connect_emissive(material_names, texture_path):
+    # Builds:  emissive file --outColor--> input1 [<material>_EmissionStrength] output --> material.emissionColor
+    #          the node's own Strength attribute --> input2 X, Y and Z
+    # so the texture is multiplied by Strength, and Strength can be changed in the Node Editor or the slider window.
+    material = cte_find_material(material_names)
+    if not material:
+        return "ERROR: No material named " + " or ".join(material_names) + " was found in the open Maya scene."
+    attribute = cte_find_attribute(material, CTE_EMISSION_COLOR)
+    if not attribute:
+        return "ERROR: The material " + material + " has no emissionColor attribute."
+    target = material + "." + attribute
+
+    # Reuses the strength node if this material already has one, or makes a new one
+    node = cte_strength_node(material)
+    if not node:
+        node = cmds.shadingNode("multiplyDivide", asUtility=True, name=material + "_EmissionStrength")
+        cmds.setAttr(node + ".operation", 1) # 1 = multiply
+        # A custom attribute that shows up in the Attribute Editor (under Extra Attributes) and the Channel Box
+        cmds.addAttr(node, longName="strength", niceName="Strength", attributeType="float",
+                     defaultValue=1.0, minValue=0.0, softMaxValue=10.0, keyable=True)
+        for axis in ("X", "Y", "Z"):
+            cte_connect(node + ".strength", node + ".input2" + axis, force=True)
+
+    # Finds the emissive file texture: already in the strength node, or plugged straight into the material
+    # (as an older version of this plugin did). Otherwise makes a new one.
+    existing = (cmds.listConnections(node + ".input1", source=True, destination=False, type="file") or
+                cmds.listConnections(target, source=True, destination=False, type="file") or [])
+    file_node = existing[0] if existing else cte_make_file_node(material + "_Emissive")
+    cte_set_file(file_node, texture_path, "sRGB") # emissive maps are colors, so sRGB like the base color
+
+    # file -> strength node -> material
+    cte_connect(file_node + ".outColor", node + ".input1", force=True)
+    cte_connect(node + ".output", target, force=True)
+
+    # aiStandardSurface starts with its emission weight at 0, which would hide the glow. Set it to 1 so the
+    # Strength node is what controls brightness. Only when it is 0, so a weight you set yourself is kept.
+    weight = cte_find_attribute(material, CTE_EMISSION_INTENSITY)
+    if weight and cmds.getAttr(material + "." + weight) == 0:
+        cmds.setAttr(material + "." + weight, 1.0)
+    return "OK: Connected " + file_node + ".outColor to " + node + ".input1 and " + node + ".output to " + target
+
 def cte_data_file_node(material, texture_path):
     # Finds a file node that already loads this exact image (so a packed ORM image is loaded only once
     # and reused for AO, roughness and metallic), or makes a new one. Data maps are always Raw.
@@ -228,13 +313,17 @@ def send_to_maya(command):
         reply = connection.recv(4096)
     return reply.decode("utf-8", "replace").strip("\x00\n\r ") #removes the invisible characters Maya adds at the end
 
-def connect_textures_in_maya(material_names, base_color_path, normal_path, invert_y, mask_items):
-    #Step 1: sends MAYA_CODE to Maya, which defines the cte_ functions there.
+def send_maya_code():
+    #Sends MAYA_CODE to Maya, which defines the cte_ functions there.
     #The code is base64-encoded so it travels as one line, then Maya decodes and runs it with exec().
     #exec(..., __main__.__dict__) runs it in Maya's main namespace. Without that, Maya runs it in a temporary
     #namespace and the functions can't find each other (cte_connect_normal couldn't see cte_find_material).
     encoded = base64.b64encode(MAYA_CODE.encode("utf-8")).decode("ascii")
     send_to_maya("import base64; exec(base64.b64decode('" + encoded + "').decode('utf-8'), __import__('__main__').__dict__)")
+
+def connect_textures_in_maya(material_names, base_color_path, normal_path, invert_y, mask_items, emissive_path):
+    #Step 1: makes sure Maya has the cte_ functions
+    send_maya_code()
 
     #Step 2: calls the functions in Maya for each texture that was found. repr() adds quotes and escapes,
     #so names and paths are sent safely. Each reply is collected in a list.
@@ -248,7 +337,24 @@ def connect_textures_in_maya(material_names, base_color_path, normal_path, inver
     if mask_items: #metallic, roughness and AO, all sent in one go
         replies.append(send_to_maya("__import__('__main__').cte_run('cte_connect_masks', " +
                                     repr(material_names) + ", " + repr(mask_items) + ")"))
+    if emissive_path:
+        replies.append(send_to_maya("__import__('__main__').cte_run('cte_connect_emissive', " +
+                                    repr(material_names) + ", " + repr(emissive_path) + ")"))
     return replies
+
+def maya_material_names(texture_set_name):
+    #The Maya material's name for a texture set: its name when the mesh was imported (that comes from the
+    #Maya material), plus its current name in case it was renamed in Painter. Either one can match.
+    texture_set = substance_painter.textureset.TextureSet.from_name(texture_set_name)
+    names = [str(texture_set.original_name)]
+    if str(texture_set.name) not in names:
+        names.append(str(texture_set.name))
+    return names
+
+def show_emission_window_in_maya():
+    #Asks Maya to open its Emission Strength window (one slider per material with an emissive texture).
+    #Returns Maya's reply as text.
+    return send_to_maya("__import__('__main__').cte_run('cte_show_emission_window')")
 
 def read_template_maps(preset_url):
     #Gets the output template's list of maps. Each map has a "fileName" pattern (e.g. "$textureSet_ORM") and
@@ -436,6 +542,15 @@ def export_textures(export_folder="", export_preset_url="", connect_maya=False, 
         all_ok = all_ok and ok
         sections.append("[" + texture_set_name + "]\n" + text) #a heading with the texture set's name, then its results
 
+    #Opens the Emission Strength slider window in Maya, listing every material that now has an emissive texture
+    try:
+        window_reply = show_emission_window_in_maya()
+        print("Maya: " + window_reply)
+        sections.append(window_reply.split(": ", 1)[-1])
+        all_ok = all_ok and window_reply.startswith("OK")
+    except OSError:
+        sections.append("Couldn't open the Emission Strength window in Maya.")
+
     message = "\n\n".join(sections)
     if all_ok: #every connection worked for every texture set
         QtWidgets.QMessageBox.information(substance_painter.ui.get_main_window(), "Connected in Maya", message)
@@ -450,20 +565,16 @@ def connect_texture_set_in_maya(texture_set_name, files, export_preset_url, inve
     #Returns (True if everything worked, the text to show in the result box).
     base_color_file = find_texture_file(files, ("basecolor", "base_color", "albedo", "diffuse"))
     normal_file = find_texture_file(files, ("normal",))
+    emissive_file = find_texture_file(files, ("emissive", "emission"))
     mask_items = find_mask_items(files, export_preset_url) #metallic, roughness and AO, read from the template
     for item in mask_items:
         print("Template: " + texture_set_name + " " + item["role"] + " is channel " + item["channel"] + " of " + item["path"])
-    if base_color_file is None and normal_file is None and not mask_items:
-        return False, "None of its files could be matched to base color, normal, metallic, roughness or AO, so nothing was connected."
+    if base_color_file is None and normal_file is None and emissive_file is None and not mask_items:
+        return False, "None of its files could be matched to base color, normal, emissive, metallic, roughness or AO, so nothing was connected."
 
-    #The Maya material's name: the texture set's name when the mesh was imported (that comes from the Maya material),
-    #plus its current name in case it was renamed in Painter. The list keeps both so either can match.
-    texture_set = substance_painter.textureset.TextureSet.from_name(texture_set_name)
-    material_names = [str(texture_set.original_name)]
-    if str(texture_set.name) not in material_names:
-        material_names.append(str(texture_set.name))
-
-    replies = connect_textures_in_maya(material_names, base_color_file, normal_file, invert_y, mask_items)
+    material_names = maya_material_names(texture_set_name)
+    replies = connect_textures_in_maya(material_names, base_color_file, normal_file, invert_y, mask_items,
+                                       emissive_file)
     for reply in replies:
         print("Maya: " + texture_set_name + ": " + reply) #writes each of Maya's replies in Painter's log window
 
@@ -473,6 +584,8 @@ def connect_texture_set_in_maya(texture_set_name, files, export_preset_url, inve
         lines.append("No base color map was exported, so the base color was not connected.")
     if not normal_file:
         lines.append("No normal map was exported, so the normal was not connected.")
+    if not emissive_file:
+        lines.append("No emissive map was exported, so emission was not connected.")
     for role in ("metallic", "roughness", "ao"):
         if not any(item["role"] == role for item in mask_items):
             lines.append("No " + role + " map was found in the template's exported files, so it was not connected.")
