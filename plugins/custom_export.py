@@ -15,6 +15,7 @@ from PySide6 import QtWidgets
 from PySide6 import QtGui #QtGui.QImageReader checks if an image has an alpha channel
 from PySide6.QtGui import QAction
 from PySide6.QtCore import QSettings #saves small values on the computer so they are remembered after Painter closes
+from PySide6 import QtCore #QtCore.Qt holds Qt's settings names, e.g. how toolbar buttons show text and pictures
 
 #Where the plugin remembers its choices. On Windows, Qt keeps these in the registry under
 #HKEY_CURRENT_USER\Software\CustomTextureExporter\custom_export
@@ -984,8 +985,18 @@ def start_plugin(): #a function that is called automatically when the plugin is 
     dock = substance_painter.ui.add_dock_widget(panel)
     dock.hide() #starts closed; the toolbar button opens it
 
-    #Creates the toolbar button. Passing mainWindow makes the toolbar its parent, so the button isn't deleted when this function ends.
-    Action = QAction("Custom Python Export", mainWindow)
+    #The tool's picture: python/assets/icons/ToolIcon.png. __file__ is this script's own path
+    #(python/plugins/custom_export.py), so ".." goes up to the python folder, then into assets/icons.
+    iconPath = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "icons", "ToolIcon.png")
+    toolIcon = QtGui.QIcon(iconPath) if os.path.isfile(iconPath) else QtGui.QIcon() #an empty icon if the file is missing
+    dock.setWindowIcon(toolIcon) #shows the picture on the window too, where Painter displays one
+
+    #Creates the toolbar button, with the tool's picture and name. Passing mainWindow makes the toolbar its parent,
+    #so the button isn't deleted when this function ends.
+    Action = QAction(toolIcon, "Custom Texture Exporter", mainWindow)
+    Action.setToolTip("Custom Texture Exporter: open the export window") #shown when the mouse rests on the button
+    #Shows the picture with the name written beside it (a toolbar shows only the picture by default)
+    mainWindow.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
 
     #Clicking the toolbar button opens the window instead of exporting.
     Action.triggered.connect(lambda: (dock.show(), dock.raise_()))
