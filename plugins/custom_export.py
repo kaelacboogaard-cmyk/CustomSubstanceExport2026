@@ -323,7 +323,7 @@ def normal_is_directx(preset_url):
                     return True
     return False
 
-def export_textures(export_folder="", export_preset_url="", connect_maya=False) : #defines a function called "export_textures". The inputs come from the window ("" if not chosen). connect_maya is True when the Maya checkbox is ticked.
+def export_textures(export_folder="", export_preset_url="", connect_maya=False, export_all=False) : #defines a function called "export_textures". The inputs come from the window ("" if not chosen). connect_maya is True when the Maya checkbox is ticked, export_all when "Export all texture sets" is chosen.
     # Verify if a project is open before trying to export something
     if not substance_painter.project.is_open() :
         QtWidgets.QMessageBox.warning(
@@ -347,18 +347,18 @@ def export_textures(export_folder="", export_preset_url="", connect_maya=False) 
             "You need to select the following before exporting:\n\n" + "\n".join(missing)) #"\n".join puts each item on its own line
         return
 
-    # Get the currently active layer stack currently being worked in and stores in in the variable called "stack"
-    stack = substance_painter.textureset.get_active_stack()
-
-    # Gets the material of the texture set stored in stack.
-    material = stack.material()
+    # Builds the list of texture sets to export, in the format Painter's export settings need: [{"rootPath": name}, ...]
+    if export_all:
+        # every texture set in the Texture Set List
+        export_list = [ { "rootPath" : str(texture_set) } for texture_set in substance_painter.textureset.all_texture_sets() ]
+    else:
+        # only the texture set currently being worked in. str(stack) turns the active stack into its name
+        stack = substance_painter.textureset.get_active_stack()
+        export_list = [ { "rootPath" : str(stack) } ]
 
     print( "Preset:" )
     print( export_preset_url )
     #These two lines write the chosen output template's URL in Painter's log window.
-
-    # Stores the resolution of the texture set in the export settings
-    resolution = material.get_resolution()
 
     # Stops with an error box if the chosen folder no longer exists (for example, it was deleted or renamed)
     if not os.path.isdir(export_folder):
@@ -374,7 +374,7 @@ def export_textures(export_folder="", export_preset_url="", connect_maya=False) 
     config = {
         "exportShaderParams"  : False, #export only the textures, not shader settings
         "exportPath" : Path, #the folder to export the textures to using the defined path vairable above.
-        "exportList" : [ { "rootPath" : str(stack) } ], #which texture set to export, str(stack) turns the active stack into its name
+        "exportList" : export_list, #which texture sets to export: the current one, or all of them (built above)
         "exportPresets" : [ { "name" : "default", "maps" : [] } ],  #an empty custom preset. Currently unused.
         "defaultExportPreset" : export_preset_url, #tells Painter which output template to use: the one chosen in the window.
         "exportParameters" : [
@@ -409,65 +409,74 @@ def export_textures(export_folder="", export_preset_url="", connect_maya=False) 
 
     print("Exported " + str(exported_count) + " textures to " + Path) #writes a summary in Painter's log window
 
-    #--- Connects the exported base color and normal map to the matching material in Maya ---
+    #--- Connects the exported textures to the matching materials in Maya ---
     if not connect_maya: #the Maya checkbox isn't ticked, so stop here
         return
 
-    #Puts every exported file path into one list (result.textures groups them by texture set)
-    all_files = [path for files in result.textures.values() for path in files]
-    base_color_file = find_texture_file(all_files, ("basecolor", "base_color", "albedo", "diffuse"))
-    normal_file = find_texture_file(all_files, ("normal",))
-    mask_items = find_mask_items(all_files, export_preset_url) #metallic, roughness and AO, read from the template
-    if base_color_file is None and normal_file is None and not mask_items:
-        QtWidgets.QMessageBox.warning(
-            substance_painter.ui.get_main_window(),
-            "No Textures to Connect",
-            "The textures were exported, but none of them could be matched to base color, normal, metallic, roughness or AO, "
-            "so nothing was connected in Maya.")
-        return
-    for item in mask_items:
-        print("Template: " + item["role"] + " is channel " + item["channel"] + " of " + item["path"]) #shows what was found in the log
-
     invert_y = normal_is_directx(export_preset_url) #True if the template exports DirectX-style normals
 
-    #The Maya material's name: the texture set's name when the mesh was imported (that comes from the Maya material),
-    #plus its current name in case it was renamed in Painter. The list keeps both so either can match.
-    material_names = [str(material.original_name)]
-    if str(material.name) not in material_names:
-        material_names.append(str(material.name))
+    #result.textures is a dictionary: { (texture set name, stack name) : [exported file paths] }.
+    #Each texture set is connected to its own Maya material, using only its own files.
+    all_ok = True       #becomes False if Maya reports a problem for any texture set
+    sections = []       #one block of text per texture set, for the result box
+    for (texture_set_name, stack_name), files in result.textures.items():
+        if not files: #nothing was exported for this texture set
+            continue
+        try:
+            ok, text = connect_texture_set_in_maya(texture_set_name, files, export_preset_url, invert_y)
+        except OSError: #Maya isn't open, or its command port isn't open
+            QtWidgets.QMessageBox.warning(
+                substance_painter.ui.get_main_window(),
+                "Can't Reach Maya",
+                "The textures were exported, but Painter couldn't connect to Maya.\n\n"
+                "Make sure Maya is open, then run this in Maya's Script Editor (Python tab):\n\n"
+                "import maya.cmds as cmds\n"
+                "cmds.commandPort(name=\":" + str(MAYA_PORT) + "\", sourceType=\"python\")")
+            return
+        all_ok = all_ok and ok
+        sections.append("[" + texture_set_name + "]\n" + text) #a heading with the texture set's name, then its results
 
-    try:
-        replies = connect_textures_in_maya(material_names, base_color_file, normal_file, invert_y, mask_items)
-    except OSError: #Maya isn't open, or its command port isn't open
-        QtWidgets.QMessageBox.warning(
-            substance_painter.ui.get_main_window(),
-            "Can't Reach Maya",
-            "The textures were exported, but Painter couldn't connect to Maya.\n\n"
-            "Make sure Maya is open, then run this in Maya's Script Editor (Python tab):\n\n"
-            "import maya.cmds as cmds\n"
-            "cmds.commandPort(name=\":" + str(MAYA_PORT) + "\", sourceType=\"python\")")
-        return
-
-    for reply in replies:
-        print("Maya: " + reply) #writes each of Maya's replies in Painter's log window
-
-    #Builds one message from all the replies, each on its own line without the "OK: " / "ERROR: " at the start
-    message = "\n\n".join(reply.split(": ", 1)[-1] for reply in replies)
-    if not base_color_file:
-        message += "\n\nNo base color map was exported, so the base color was not connected."
-    if not normal_file:
-        message += "\n\nNo normal map was exported, so the normal was not connected."
-    for role in ("metallic", "roughness", "ao"):
-        if not any(item["role"] == role for item in mask_items):
-            message += "\n\nNo " + role + " map was found in the template's exported files, so it was not connected."
-
-    if all(reply.startswith("OK") for reply in replies): #every connection worked
+    message = "\n\n".join(sections)
+    if all_ok: #every connection worked for every texture set
         QtWidgets.QMessageBox.information(substance_painter.ui.get_main_window(), "Connected in Maya", message)
     else:
         QtWidgets.QMessageBox.warning(
             substance_painter.ui.get_main_window(),
             "Maya Connection Problem",
             "The textures were exported, but Maya reported a problem:\n\n" + message)
+
+def connect_texture_set_in_maya(texture_set_name, files, export_preset_url, invert_y):
+    #Connects one texture set's exported files to its Maya material.
+    #Returns (True if everything worked, the text to show in the result box).
+    base_color_file = find_texture_file(files, ("basecolor", "base_color", "albedo", "diffuse"))
+    normal_file = find_texture_file(files, ("normal",))
+    mask_items = find_mask_items(files, export_preset_url) #metallic, roughness and AO, read from the template
+    for item in mask_items:
+        print("Template: " + texture_set_name + " " + item["role"] + " is channel " + item["channel"] + " of " + item["path"])
+    if base_color_file is None and normal_file is None and not mask_items:
+        return False, "None of its files could be matched to base color, normal, metallic, roughness or AO, so nothing was connected."
+
+    #The Maya material's name: the texture set's name when the mesh was imported (that comes from the Maya material),
+    #plus its current name in case it was renamed in Painter. The list keeps both so either can match.
+    texture_set = substance_painter.textureset.TextureSet.from_name(texture_set_name)
+    material_names = [str(texture_set.original_name)]
+    if str(texture_set.name) not in material_names:
+        material_names.append(str(texture_set.name))
+
+    replies = connect_textures_in_maya(material_names, base_color_file, normal_file, invert_y, mask_items)
+    for reply in replies:
+        print("Maya: " + texture_set_name + ": " + reply) #writes each of Maya's replies in Painter's log window
+
+    #Builds the text from all the replies, each on its own line without the "OK: " / "ERROR: " at the start
+    lines = [reply.split(": ", 1)[-1] for reply in replies]
+    if not base_color_file:
+        lines.append("No base color map was exported, so the base color was not connected.")
+    if not normal_file:
+        lines.append("No normal map was exported, so the normal was not connected.")
+    for role in ("metallic", "roughness", "ao"):
+        if not any(item["role"] == role for item in mask_items):
+            lines.append("No " + role + " map was found in the template's exported files, so it was not connected.")
+    return all(reply.startswith("OK") for reply in replies), "\n".join(lines)
 
 def start_plugin(): #a function that is called automatically when the plugin is ticked in the Python menu.
     #Creates the toolbar for the tool, stored in the variable "mainWindow"
@@ -580,7 +589,16 @@ def start_plugin(): #a function that is called automatically when the plugin is 
     outputTemplateUI.addWidget(presetButton)
     layout.addLayout(outputTemplateUI) #puts the row inside the window
 
-    #--- Maya checkbox: when ticked, the base color is connected in Maya after exporting ---
+    #--- Export scope: a drop-down menu to export only the current texture set, or all of them ---
+    layout.addWidget(QtWidgets.QLabel("Texture sets:"))
+    scopeMenu = QtWidgets.QComboBox() #a drop-down menu; you can only pick from its options, not type
+    scopeMenu.addItem("Export current texture set") #option 0
+    scopeMenu.addItem("Export all texture sets")    #option 1
+    scopeMenu.setCurrentIndex(settings.value("export_scope", 0, type=int)) #the option remembered from last time
+    scopeMenu.currentIndexChanged.connect(lambda index: settings.setValue("export_scope", index)) #remembers the choice
+    layout.addWidget(scopeMenu)
+
+    #--- Maya checkbox: when ticked, the textures are connected in Maya after exporting ---
     mayaCheckBox = QtWidgets.QCheckBox("Connect Textures to Material in Maya")
     mayaCheckBox.setChecked(settings.value("connect_maya", False, type=bool)) #ticked or not, as remembered from last time
     mayaCheckBox.toggled.connect(lambda checked: settings.setValue("connect_maya", checked)) #remembers the choice
@@ -588,8 +606,10 @@ def start_plugin(): #a function that is called automatically when the plugin is 
 
     #--- Export button ---
     exportButton = QtWidgets.QPushButton("Export Textures")
-    #clicking the button runs the export, passing in the folder, the template, and whether the Maya box is ticked
-    exportButton.clicked.connect(lambda: export_textures(folderBox.text(), chosenPreset["url"], mayaCheckBox.isChecked()))
+    #clicking the button runs the export, passing in the folder, the template, whether the Maya box is ticked,
+    #and whether "Export all texture sets" is chosen (currentIndex() == 1 is True for the second option)
+    exportButton.clicked.connect(lambda: export_textures(folderBox.text(), chosenPreset["url"], mayaCheckBox.isChecked(),
+                                                         scopeMenu.currentIndex() == 1))
     layout.addWidget(exportButton)
     layout.addStretch() #pushes everything to the top of the window
 
