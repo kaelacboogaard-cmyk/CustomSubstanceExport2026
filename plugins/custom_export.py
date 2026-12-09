@@ -24,6 +24,7 @@ settings = QSettings("CustomTextureExporter", "custom_export")
 plugin_widgets = []
 #stores an empty list of everything the plugin adds to Painter's interface and removes it when the plugin is turned off.
 
+#Maya connection
 #socket lets Painter talk to other programs over the network (here: Maya on the same computer).
 #base64 turns text into a safe single line of letters and numbers so it can be sent in one message.
 import socket
@@ -489,7 +490,7 @@ def open_emission_window():
                                           reply.split(": ", 1)[-1] + "\n\nExport with \"Connect Textures to Material in Maya\" "
                                           "ticked and an emissive map in your template first.")
     #when it worked, the window simply appears in Maya, so no message box is needed
-
+#Map matching.
 def read_template_maps(preset_url):
     #Gets the output template's list of maps. Each map has a "fileName" pattern (e.g. "$textureSet_ORM") and
     #"channels", each saying which image channel ("R", "G", "B", "A" or "L" for grayscale) holds which
@@ -583,6 +584,7 @@ def normal_is_directx(preset_url):
                     return True
     return False
 
+#Export
 def export_textures(export_folder="", export_preset_url="", connect_maya=False, export_all=False, udims=False, refresh=False) : #defines a function called "export_textures". The inputs come from the window ("" if not chosen). connect_maya is True when the Maya checkbox is ticked, export_all when "Export all texture sets" is chosen, udims when "Export as UDIMs" is ticked, refresh when the Refresh button is on.
     # Verify if a project is open before trying to export something
     if not substance_painter.project.is_open() :
@@ -807,6 +809,8 @@ def connect_texture_set_in_maya(texture_set_name, files, export_preset_url, inve
         if not any(item["role"] == role for item in mask_items):
             lines.append("No " + role + " map was found in the template's exported files, so it was not connected.")
     return all(reply.startswith("OK") for reply in replies), "\n".join(lines)
+
+# Tool Window
 
 def start_plugin(): #a function that is called automatically when the plugin is ticked in the Python menu.
     #Creates the toolbar for the tool, stored in the variable "mainWindow"

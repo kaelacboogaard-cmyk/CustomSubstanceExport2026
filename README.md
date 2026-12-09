@@ -57,3 +57,13 @@
 <img src = "./assets/images/Refresh.png">
 
 ## Project Structure
+- #### The assets folder stores all images and icons used for the plugin. The icons subfolder stores the toolbar icon for the tool. The images folder stores screenshots used in this README.
+- #### In the plugins folder, "custom_export.py" is the python script for the Custom Texture Exporter tool.
+- #### .gitignore tells github what modules, scripts, or folders to ignore.
+
+|Part|Lines|Purpose|
+|-|-|-|
+|Tool window|811 to the end, start_plugin(), and close plugin()|creates the toolbar button and the tool window. close_plugin() removes them.|
+|Export|586-754 and export_textures()|checks the settings and exports the textures from painter|
+|Map matching|493-584, image_has_alpha(), and 755|Work out which file is the base color, roughness, metallic, etc.|
+|Maya connection|27-490|sends Python code to Maya through port 7001. The code in MAYA_CODE creates the texture nodes and connects them to their matching materials.|
