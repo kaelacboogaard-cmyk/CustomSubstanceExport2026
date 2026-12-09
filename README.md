@@ -24,16 +24,16 @@
 <img src = "./assets/images/Files.jpg">
 
 4. #### In substance painter, choose Python > Reload Plugins Folder. If "custom_export" does not show up, restart painter.
-5. #### once it appears in the Python menu, "tick custom_export."
+5. #### once it appears in the Python menu, tick "custom_export."
 6. #### The plugin should now appear in the tool bar.
 
 <img src = "./assets/images/PluginInstall.png">
 
 ### Maya
-1. #### Open your scene in Maya, The material names must match the texture set names in Painter.
+1. #### Open your scene in Maya. The material names must match the texture set names in Painter.
 2. #### In Maya's Script Editor, run this in a Python tab:
 
        import maya.cmds as cmds
        cmds.commandPort(name=":7001", sourceType="python")
 
-### How to Use.
+## How to Use
